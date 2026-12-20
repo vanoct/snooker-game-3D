@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.vite/
+.scratch/
+*.local
+.DS_Store
+Thumbs.db
+/handoff/
+/sound/
+.env
+.env.*
+!.env.example
