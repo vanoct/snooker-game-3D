@@ -11,6 +11,17 @@ export interface SceneManagerOptions {
 
 export type FrameCallback = (dtSeconds: number, elapsedSeconds: number) => void;
 
+export interface PipViewportConfig {
+  readonly camera: THREE.Camera;
+  /** Pixel rect relative to canvas top-left (CSS pixels) */
+  readonly getRect: () => {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+}
+
 const MAX_FRAME_DT_SECONDS = 0.05;
 
 function disposeMaterial(
@@ -45,6 +56,9 @@ export class SceneManager {
   private lastTimeMs: number | null = null;
   private elapsedSeconds = 0;
   private frameCallback: FrameCallback | null = null;
+  private pipConfig: PipViewportConfig | null = null;
+  private viewportWidth: number;
+  private viewportHeight: number;
   private disposed = false;
 
   constructor(options: SceneManagerOptions) {
@@ -56,6 +70,8 @@ export class SceneManager {
 
     const initialWidth = Math.max(1, this.container.clientWidth);
     const initialHeight = Math.max(1, this.container.clientHeight);
+    this.viewportWidth = initialWidth;
+    this.viewportHeight = initialHeight;
     this.camera = new THREE.PerspectiveCamera(
       options.cameraFovDeg ?? 42,
       initialWidth / initialHeight,
@@ -131,6 +147,10 @@ export class SceneManager {
     return rig;
   }
 
+  public setPipViewport(config: PipViewportConfig | null): void {
+    this.pipConfig = config;
+  }
+
   public handleResize(width: number, height: number): void {
     if (
       this.disposed ||
@@ -141,6 +161,8 @@ export class SceneManager {
     ) {
       return;
     }
+    this.viewportWidth = width;
+    this.viewportHeight = height;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.maxPixelRatio));
@@ -172,7 +194,7 @@ export class SceneManager {
       if (this.disposed || this.rafId === null) {
         return;
       }
-      this.renderer.render(this.scene, this.camera);
+      this.renderOnce();
       this.rafId = window.requestAnimationFrame(tick);
     };
 
@@ -191,7 +213,34 @@ export class SceneManager {
     if (this.disposed) {
       return;
     }
+    this.renderer.setScissorTest(false);
+    this.renderer.setViewport(0, 0, this.viewportWidth, this.viewportHeight);
     this.renderer.render(this.scene, this.camera);
+
+    if (this.pipConfig) {
+      const rect = this.pipConfig.getRect();
+      if (
+        rect &&
+        Number.isFinite(rect.x) &&
+        Number.isFinite(rect.y) &&
+        Number.isFinite(rect.width) &&
+        Number.isFinite(rect.height) &&
+        rect.width > 4 &&
+        rect.height > 4
+      ) {
+        const glY = this.viewportHeight - rect.y - rect.height;
+        const prevAutoClear = this.renderer.autoClear;
+        this.renderer.autoClear = false;
+        this.renderer.setScissorTest(true);
+        this.renderer.setViewport(rect.x, glY, rect.width, rect.height);
+        this.renderer.setScissor(rect.x, glY, rect.width, rect.height);
+        this.renderer.clear(true, true, false);
+        this.renderer.render(this.scene, this.pipConfig.camera);
+        this.renderer.setScissorTest(false);
+        this.renderer.setViewport(0, 0, this.viewportWidth, this.viewportHeight);
+        this.renderer.autoClear = prevAutoClear;
+      }
+    }
   }
 
   public dispose(): void {
@@ -200,6 +249,7 @@ export class SceneManager {
     }
     this.disposed = true;
     this.frameCallback = null;
+    this.pipConfig = null;
     this.stop();
     this.resizeObserver.disconnect();
 
