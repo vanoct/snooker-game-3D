@@ -31,7 +31,6 @@ import {
   computeInitialAimAngle,
   type AimState,
 } from "./renderer3d/aimController";
-import { AimGuide3D } from "./renderer3d/aimGuide3d";
 import { BallRenderer, type CueBallStyle } from "./renderer3d/ballRenderer";
 import {
   CameraController,
@@ -40,11 +39,25 @@ import {
   type PostShotCameraPolicy,
 } from "./renderer3d/cameraController";
 import {
-  CUE_BASE_GAP_METERS,
-  CUE_MAX_PULLBACK_METERS,
   computeCueClearance,
   type CueObstacleSource,
 } from "./renderer3d/cueClearance";
+import {
+  CueRenderer,
+  computePullbackMeters,
+  type CueStrikePose,
+} from "./renderer3d/cueRenderer";
+import {
+  GUIDELINE_LEVEL_OPTIONS,
+  Guideline3D,
+  loadSavedGuidelineLevel,
+  loadSavedShowShotTrail,
+  resolveGuidelinePolicy,
+  resolveStunGuideForLevel,
+  saveGuidelineLevel,
+  saveShowShotTrail,
+  type GuidelineLevel,
+} from "./renderer3d/guideline3d";
 import { SceneManager } from "./renderer3d/sceneManager";
 import { buildSnookerTable, RAIL_OUTER_MARGIN_METERS } from "./renderer3d/tableBuilder";
 import {
@@ -163,7 +176,11 @@ function getDynamicHint(
   lockState: AimState["lockState"],
   fastForwarding: boolean,
   isPointerLocked: boolean,
+  isThrusting: boolean,
 ): string {
+  if (isThrusting) {
+    return "出杆击球中...";
+  }
   if (snapshot.phase === "SIMULATING") {
     return fastForwarding
       ? "快进模拟中（3x）· 松开 F 恢复常速"
@@ -224,7 +241,8 @@ export function App() {
   const geometryRef = useRef<TableGeometry | null>(null);
   const sceneManagerRef = useRef<SceneManager | null>(null);
   const ballRendererRef = useRef<BallRenderer | null>(null);
-  const aimGuideRef = useRef<AimGuide3D | null>(null);
+  const guidelineRef = useRef<Guideline3D | null>(null);
+  const cueRendererRef = useRef<CueRenderer | null>(null);
   const cameraControllerRef = useRef<CameraController | null>(null);
   const aimControllerRef = useRef<AimController | null>(null);
   const soundEngineRef = useRef<SnookerSoundEngine | null>(null);
@@ -243,6 +261,9 @@ export function App() {
   const volumeRef = useRef<number>(0.75);
   const mutedRef = useRef<boolean>(false);
   const showShotPipRef = useRef<boolean>(true);
+  const strikeThrustingRef = useRef<boolean>(false);
+  const isDraggingBallRef = useRef<boolean>(false);
+  const aimDistanceRef = useRef<number | null>(null);
 
   const initialSession = useRef<PracticeSession | null>(null);
   if (!initialSession.current) {
@@ -266,6 +287,19 @@ export function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>("cue-line");
   const [postShotPolicy, setPostShotPolicy] = useState<PostShotCameraPolicy>("keep-eye");
   const [showShotPip, setShowShotPip] = useState<boolean>(true);
+  const [guidelineLevel, setGuidelineLevel] = useState<GuidelineLevel>(() =>
+    loadSavedGuidelineLevel(),
+  );
+  const guidelineLevelRef = useRef<GuidelineLevel>(guidelineLevel);
+  guidelineLevelRef.current = guidelineLevel;
+  const [showShotTrail, setShowShotTrail] = useState<boolean>(() =>
+    loadSavedShowShotTrail(),
+  );
+  const showShotTrailRef = useRef<boolean>(showShotTrail);
+  showShotTrailRef.current = showShotTrail;
+  const [strikeThrusting, setStrikeThrusting] = useState<boolean>(false);
+  const [isDraggingBall, setIsDraggingBall] = useState<boolean>(false);
+  const [aimDistanceMeters, setAimDistanceMeters] = useState<number | null>(null);
   const [orbitFocus, setOrbitFocus] = useState<OrbitFocusMode>("table");
   const [eyeHeightMeters, setEyeHeightMeters] = useState<number>(0.24);
   const [railClearanceActive, setRailClearanceActive] = useState<boolean>(false);
@@ -319,25 +353,40 @@ export function App() {
     }
   }, []);
 
+  const syncAimDistanceUi = useCallback((nextDist: number | null): void => {
+    const prev = aimDistanceRef.current;
+    if (nextDist === null && prev === null) {
+      return;
+    }
+    if (
+      nextDist === null ||
+      prev === null ||
+      Math.abs(nextDist - prev) > 0.002
+    ) {
+      aimDistanceRef.current = nextDist;
+      setAimDistanceMeters(nextDist);
+    }
+  }, []);
+
   const refreshAimGuide = useCallback((): void => {
-    const guide = aimGuideRef.current;
+    const guideline = guidelineRef.current;
+    const cueRenderer = cueRendererRef.current;
     const session = sessionRef.current;
     const snap = snapshotRef.current;
     const aim = aimControllerRef.current;
-    if (!guide || !session || !snap || !aim) {
+    if (!guideline || !cueRenderer || !session || !snap || !aim) {
       return;
     }
 
     const curAim = aim.getState();
     const cueBall = getCueBall(snap.balls);
     const isAimingCue = snap.phase === "AIMING" && cueBall !== null && !cueBall.potted;
+    const thrusting = strikeThrustingRef.current || cueRenderer.isThrusting();
     let effectiveTipOffset = curAim.tipOffset;
-    let cueElevationRad: number | undefined;
+    let cueElevationRad = 1.8 * (Math.PI / 180);
 
     if (isAimingCue && cueBall) {
-      const pullbackMeters =
-        CUE_BASE_GAP_METERS +
-        Math.max(0, Math.min(1, curAim.power)) * CUE_MAX_PULLBACK_METERS;
+      const pullbackMeters = computePullbackMeters(curAim.power, curAim.lockState);
       const clearance = computeCueClearance({
         cueBall,
         aimAngleRad: curAim.angleRad,
@@ -350,8 +399,9 @@ export function App() {
       cueElevationRad = clearance.elevationRad;
       effectiveTipOffset = clearance.clampedTipOffset;
       if (
-        Math.abs(effectiveTipOffset.x - curAim.tipOffset.x) > 1e-4 ||
-        Math.abs(effectiveTipOffset.y - curAim.tipOffset.y) > 1e-4
+        !thrusting &&
+        (Math.abs(effectiveTipOffset.x - curAim.tipOffset.x) > 1e-4 ||
+          Math.abs(effectiveTipOffset.y - curAim.tipOffset.y) > 1e-4)
       ) {
         aim.setTipOffset(effectiveTipOffset);
         syncAimUi();
@@ -368,19 +418,50 @@ export function App() {
     const preview =
       isAimingCue && cueBall ? session.computeAimPreview(curAim.angleRad) : null;
 
-    guide.update({
+    syncAimDistanceUi(
+      preview && preview.hit.kind === "ball" ? preview.travelDistance : null,
+    );
+
+    guideline.update({
+      level: guidelineLevelRef.current,
       phase: snap.phase,
+      activePreset: snap.activePreset,
       cuePlacementArea: snap.cuePlacementArea,
+      balls: snap.balls,
       cueBall,
       aimAngleRad: curAim.angleRad,
       power: curAim.power,
       tipOffset: effectiveTipOffset,
       lockState: curAim.lockState,
       aimPreview: preview,
-      cueElevationRad,
+      lastShotTrail: snap.lastShotTrail,
+      showShotTrail: showShotTrailRef.current,
+      shotCount: snap.shotCount,
+      isDraggingBall: isDraggingBallRef.current,
+      isThrusting: thrusting,
       ghostPlacement: ghostRef.current,
     });
-  }, [syncAimUi, syncCueClearanceUi]);
+
+    if (!cueRenderer.isAnimatingStrike()) {
+      const showCue = isAimingCue && cueBall !== null && !(ghostRef.current?.visible);
+      if (showCue && cueBall) {
+        const maxOffsetMeters = snap.table.ballRadius * snap.physics.maxTipOffsetRatio;
+        const yTipMeters = snap.table.ballRadius + effectiveTipOffset.y * maxOffsetMeters;
+        cueRenderer.setAimPose({
+          cueBallX: cueBall.x,
+          cueBallY: cueBall.y,
+          aimAngleRad: curAim.angleRad,
+          power: curAim.power,
+          tipOffset: effectiveTipOffset,
+          lockState: curAim.lockState,
+          elevationRad: cueElevationRad,
+          yTipMeters,
+        });
+      } else {
+        cueRenderer.setAimPose(null);
+      }
+    }
+  }, [syncAimDistanceUi, syncAimUi, syncCueClearanceUi]);
 
   const commitSnapshot = useCallback(
     (nextSnap: SessionSnapshot, resetAimAngle = false): void => {
@@ -403,8 +484,12 @@ export function App() {
   const performStrike = useCallback((): void => {
     const session = sessionRef.current;
     const aim = aimControllerRef.current;
+    const cueRenderer = cueRendererRef.current;
     const snap = snapshotRef.current;
-    if (!session || !aim || !snap || snap.phase !== "AIMING") {
+    if (!session || !aim || !cueRenderer || !snap || snap.phase !== "AIMING") {
+      return;
+    }
+    if (strikeThrustingRef.current || cueRenderer.isThrusting()) {
       return;
     }
     if (
@@ -417,31 +502,34 @@ export function App() {
 
     const curAimForStrike = aim.getState();
     const cueBallForStrike = getCueBall(snap.balls);
-    if (cueBallForStrike && !cueBallForStrike.potted) {
-      const strikeClearance = computeCueClearance({
-        cueBall: cueBallForStrike,
-        aimAngleRad: curAimForStrike.angleRad,
-        balls: snap.balls,
-        table: snap.table,
-        tipOffset: curAimForStrike.tipOffset,
-        maxTipOffsetRatio: snap.physics.maxTipOffsetRatio,
-        pullbackMeters:
-          CUE_BASE_GAP_METERS +
-          Math.max(0, Math.min(1, curAimForStrike.power)) * CUE_MAX_PULLBACK_METERS,
-      });
-      if (
-        Math.abs(strikeClearance.clampedTipOffset.x - curAimForStrike.tipOffset.x) > 1e-4 ||
-        Math.abs(strikeClearance.clampedTipOffset.y - curAimForStrike.tipOffset.y) > 1e-4
-      ) {
-        aim.setTipOffset(strikeClearance.clampedTipOffset);
-        syncAimUi();
-      }
-      syncCueClearanceUi({
-        minTipY: strikeClearance.minTipY,
-        elevationDeg: strikeClearance.elevationDeg,
-        blockedBy: strikeClearance.blockedBy,
-      });
+    if (!cueBallForStrike || cueBallForStrike.potted) {
+      return;
     }
+
+    const strikeClearance = computeCueClearance({
+      cueBall: cueBallForStrike,
+      aimAngleRad: curAimForStrike.angleRad,
+      balls: snap.balls,
+      table: snap.table,
+      tipOffset: curAimForStrike.tipOffset,
+      maxTipOffsetRatio: snap.physics.maxTipOffsetRatio,
+      pullbackMeters: computePullbackMeters(
+        curAimForStrike.power,
+        curAimForStrike.lockState,
+      ),
+    });
+    if (
+      Math.abs(strikeClearance.clampedTipOffset.x - curAimForStrike.tipOffset.x) > 1e-4 ||
+      Math.abs(strikeClearance.clampedTipOffset.y - curAimForStrike.tipOffset.y) > 1e-4
+    ) {
+      aim.setTipOffset(strikeClearance.clampedTipOffset);
+      syncAimUi();
+    }
+    syncCueClearanceUi({
+      minTipY: strikeClearance.minTipY,
+      elevationDeg: strikeClearance.elevationDeg,
+      blockedBy: strikeClearance.blockedBy,
+    });
 
     const strikeInput = aim.buildStrikeInput(
       snap.rules.mode === "rule-break" &&
@@ -456,17 +544,50 @@ export function App() {
       return;
     }
 
+    const tipOffset = strikeInput.tipOffset ?? { x: 0, y: 0 };
+    const maxOffsetMeters = snap.table.ballRadius * snap.physics.maxTipOffsetRatio;
+    const frozenPose: CueStrikePose = {
+      cueBallX: cueBallForStrike.x,
+      cueBallY: cueBallForStrike.y,
+      aimAngleRad: strikeInput.angleRad,
+      power: strikeInput.power,
+      tipOffset,
+      lockState: curAimForStrike.lockState,
+      elevationRad: strikeClearance.elevationRad,
+      yTipMeters: snap.table.ballRadius + tipOffset.y * maxOffsetMeters,
+    };
+
     unlockAudio();
+    cancelPointerSessionRef.current?.();
     exitPointerLockRef.current?.();
     setShowOutcomeToast(false);
-    session.strike(strikeInput);
-    cameraControllerRef.current?.notifyShotStarted(strikeInput.angleRad);
-    const nextSnap = session.getSnapshot();
-    snapshotRef.current = nextSnap;
-    setSnapshot(nextSnap);
     ghostRef.current = null;
-    refreshAimGuide();
-    syncCameraUi();
+
+    const started = cueRenderer.startStrike(frozenPose, () => {
+      strikeThrustingRef.current = false;
+      setStrikeThrusting(false);
+
+      const liveSession = sessionRef.current;
+      if (!liveSession) {
+        return;
+      }
+      liveSession.strike(strikeInput);
+      // Drain the queued cue_strike event on the exact impact frame so audio & visual sync with zero double-trigger
+      const impactSnap = liveSession.step(0, 1);
+      soundEngineRef.current?.playEvents(impactSnap.recentEvents);
+      cameraControllerRef.current?.notifyShotStarted(strikeInput.angleRad);
+      snapshotRef.current = impactSnap;
+      setSnapshot(impactSnap);
+      guidelineRef.current?.invalidateTrailCache();
+      refreshAimGuide();
+      syncCameraUi();
+    });
+
+    if (started) {
+      strikeThrustingRef.current = true;
+      setStrikeThrusting(true);
+      refreshAimGuide();
+    }
   }, [refreshAimGuide, syncAimUi, syncCameraUi, syncCueClearanceUi, unlockAudio]);
 
   const handleSetCameraMode = useCallback(
@@ -482,6 +603,7 @@ export function App() {
       if (
         nextMode === "cue-line" &&
         snap?.phase === "AIMING" &&
+        !strikeThrustingRef.current &&
         aim?.getState().lockState === "unlocked"
       ) {
         requestPointerLockRef.current?.();
@@ -493,6 +615,9 @@ export function App() {
   );
 
   const handleResetRack = useCallback((): void => {
+    if (strikeThrustingRef.current) {
+      return;
+    }
     const session = sessionRef.current;
     const ballRenderer = ballRendererRef.current;
     const aim = aimControllerRef.current;
@@ -502,6 +627,8 @@ export function App() {
     }
     unlockAudio();
     cancelPointerSessionRef.current?.();
+    cueRendererRef.current?.cancelAnimation();
+    guidelineRef.current?.invalidateTrailCache();
     setShowOutcomeToast(false);
     const nextSnap = session.resetRack();
     ballRenderer?.resetDropState();
@@ -515,6 +642,9 @@ export function App() {
 
   const handleLoadPreset = useCallback(
     (preset: RackPresetId): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const session = sessionRef.current;
       const ballRenderer = ballRendererRef.current;
       const aim = aimControllerRef.current;
@@ -524,6 +654,8 @@ export function App() {
       }
       unlockAudio();
       cancelPointerSessionRef.current?.();
+      cueRendererRef.current?.cancelAnimation();
+      guidelineRef.current?.invalidateTrailCache();
       setShowOutcomeToast(false);
       // Escape drills strictly run under rule-break with fixed cue ball entering AIMING directly
       if (isEscapeDrillId(preset) && session.getSnapshot().rules.mode !== "rule-break") {
@@ -543,6 +675,9 @@ export function App() {
 
   const handleSetMode = useCallback(
     (nextMode: PracticeMode): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const session = sessionRef.current;
       const ballRenderer = ballRendererRef.current;
       const aim = aimControllerRef.current;
@@ -551,6 +686,8 @@ export function App() {
       }
       unlockAudio();
       cancelPointerSessionRef.current?.();
+      cueRendererRef.current?.cancelAnimation();
+      guidelineRef.current?.invalidateTrailCache();
       setShowOutcomeToast(false);
       const nextSnap = session.setMode(nextMode);
       ballRenderer?.sync(nextSnap.balls, 0);
@@ -562,6 +699,9 @@ export function App() {
   );
 
   const handleUndo = useCallback((): void => {
+    if (strikeThrustingRef.current) {
+      return;
+    }
     const session = sessionRef.current;
     const ballRenderer = ballRendererRef.current;
     const aim = aimControllerRef.current;
@@ -575,6 +715,8 @@ export function App() {
     }
     unlockAudio();
     cancelPointerSessionRef.current?.();
+    cueRendererRef.current?.cancelAnimation();
+    guidelineRef.current?.invalidateTrailCache();
     setShowOutcomeToast(false);
     ballRenderer?.resetDropState();
     ballRenderer?.sync(result.snapshot.balls, 0);
@@ -587,6 +729,9 @@ export function App() {
 
   const handleTipOffsetChange = useCallback(
     (next: CueTipOffset): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const aim = aimControllerRef.current;
       if (!aim) {
         return;
@@ -601,6 +746,9 @@ export function App() {
 
   const handlePowerSliderChange = useCallback(
     (nextPower: number): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const aim = aimControllerRef.current;
       if (!aim) {
         return;
@@ -612,6 +760,39 @@ export function App() {
     },
     [refreshAimGuide, syncAimUi, unlockAudio],
   );
+
+  const handleSetGuidelineLevel = useCallback(
+    (nextLevel: GuidelineLevel): void => {
+      guidelineLevelRef.current = nextLevel;
+      setGuidelineLevel(nextLevel);
+      saveGuidelineLevel(nextLevel);
+      refreshAimGuide();
+    },
+    [refreshAimGuide],
+  );
+
+  const handleCycleGuidelineLevel = useCallback((): void => {
+    const idx = GUIDELINE_LEVEL_OPTIONS.findIndex(
+      (opt) => opt.value === guidelineLevelRef.current,
+    );
+    const next =
+      GUIDELINE_LEVEL_OPTIONS[(idx + 1) % GUIDELINE_LEVEL_OPTIONS.length].value;
+    handleSetGuidelineLevel(next);
+  }, [handleSetGuidelineLevel]);
+
+  const handleSetShowShotTrail = useCallback(
+    (show: boolean): void => {
+      showShotTrailRef.current = show;
+      setShowShotTrail(show);
+      saveShowShotTrail(show);
+      refreshAimGuide();
+    },
+    [refreshAimGuide],
+  );
+
+  const handleToggleShowShotTrail = useCallback((): void => {
+    handleSetShowShotTrail(!showShotTrailRef.current);
+  }, [handleSetShowShotTrail]);
 
   const handleToggleMute = useCallback((): void => {
     setMuted((prev) => {
@@ -662,6 +843,9 @@ export function App() {
 
   const handleNominateColor = useCallback(
     (color: ColorBallKind): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const session = sessionRef.current;
       if (!session) {
         return;
@@ -675,6 +859,9 @@ export function App() {
 
   const handleNominateFreeBall = useCallback(
     (ballId: number): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const session = sessionRef.current;
       if (!session) {
         return;
@@ -730,6 +917,7 @@ export function App() {
       }
       if (session.placeBall(ballId, pos.x, pos.y)) {
         unlockAudio();
+        guidelineRef.current?.invalidateTrailCache();
         const nextSnap = session.getSnapshot();
         ballRenderer?.sync(nextSnap.balls, 0);
         commitSnapshot(nextSnap, false);
@@ -821,9 +1009,13 @@ export function App() {
     sceneManager.scene.add(ballRenderer.group);
     ballRendererRef.current = ballRenderer;
 
-    const aimGuide = new AimGuide3D(table, physics);
-    sceneManager.scene.add(aimGuide.group);
-    aimGuideRef.current = aimGuide;
+    const guideline = new Guideline3D(table, geometry, physics);
+    sceneManager.scene.add(guideline.group);
+    guidelineRef.current = guideline;
+
+    const cueRenderer = new CueRenderer(table, physics.maxTipOffsetRatio);
+    sceneManager.scene.add(cueRenderer.group);
+    cueRendererRef.current = cueRenderer;
 
     const cameraController = new CameraController({
       initialMode: "cue-line",
@@ -941,6 +1133,10 @@ export function App() {
       if (ghostRef.current) {
         ghostRef.current = null;
       }
+      if (isDraggingBallRef.current) {
+        isDraggingBallRef.current = false;
+        setIsDraggingBall(false);
+      }
       refreshAimGuide();
     };
     cancelPointerSessionRef.current = cancelPointerSession;
@@ -972,6 +1168,9 @@ export function App() {
     };
 
     const onPointerDown = (event: PointerEvent): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       unlockAudio();
       if (event.button !== 0 && event.button !== 2) {
         return;
@@ -1036,6 +1235,8 @@ export function App() {
         const pick = pickBallAtRay(ndc, sceneManager.camera, snap.balls, table, 1.25);
         if (pick) {
           pickedBallId = pick.ballId;
+          isDraggingBallRef.current = true;
+          setIsDraggingBall(true);
           const preview = session.previewBallPlacement(
             pick.ballId,
             pick.ball.x,
@@ -1091,6 +1292,9 @@ export function App() {
     };
 
     const onPointerMove = (event: PointerEvent): void => {
+      if (strikeThrustingRef.current) {
+        return;
+      }
       const snap = snapshotRef.current;
       const cam = cameraControllerRef.current;
       const aim = aimControllerRef.current;
@@ -1297,8 +1501,13 @@ export function App() {
       if (p.pickedBallId !== null) {
         const ghost = ghostRef.current;
         ghostRef.current = null;
+        if (isDraggingBallRef.current) {
+          isDraggingBallRef.current = false;
+          setIsDraggingBall(false);
+        }
         if (!cancelled && p.dragging && ghost && ghost.isValid) {
           if (session.placeBall(p.pickedBallId, ghost.coreX, ghost.coreY)) {
+            guidelineRef.current?.invalidateTrailCache();
             const nextSnap = session.getSnapshot();
             ballRenderer.sync(nextSnap.balls, 0);
             commitSnapshot(nextSnap, false);
@@ -1372,6 +1581,9 @@ export function App() {
 
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
+      if (strikeThrustingRef.current) {
+        return;
+      }
       unlockAudio();
       const cam = cameraControllerRef.current;
       if (!cam) {
@@ -1386,6 +1598,18 @@ export function App() {
         shiftDownRef.current = true;
       }
       if (isEditableTarget(event.target)) {
+        return;
+      }
+      if (strikeThrustingRef.current) {
+        if (
+          event.ctrlKey ||
+          event.metaKey ||
+          event.altKey ||
+          /^F([1-9]|1[0-2])$/.test(event.key)
+        ) {
+          return;
+        }
+        event.preventDefault();
         return;
       }
       const key = event.key.toLowerCase();
@@ -1441,6 +1665,16 @@ export function App() {
       if (key === "m") {
         event.preventDefault();
         handleToggleMute();
+        return;
+      }
+      if (key === "g") {
+        event.preventDefault();
+        handleCycleGuidelineLevel();
+        return;
+      }
+      if (key === "t") {
+        event.preventDefault();
+        handleToggleShowShotTrail();
         return;
       }
       if (key === "f") {
@@ -1542,13 +1776,17 @@ export function App() {
 
     // High-frequency rAF loop (zero per-frame React setState!)
     let lastRailFlag = cameraController.getState().railClearanceActive;
-    sceneManager.start((dtSeconds) => {
+    sceneManager.start((dtSeconds, elapsedSeconds) => {
       const curSnap = snapshotRef.current;
       if (!curSnap) {
         return;
       }
 
-      if (curSnap.phase === "SIMULATING") {
+      const wasSimulating = curSnap.phase === "SIMULATING";
+      // Advance 3D cue strike animation first so thrust completion triggers impact cleanly
+      cueRenderer.update(dtSeconds);
+
+      if (wasSimulating) {
         const timeScale = fastForwardRef.current ? FAST_FORWARD_SCALE : 1;
         const nextSnap = session.step(dtSeconds, timeScale);
         // Single audio dispatch strictly after session.step() to prevent double triggering
@@ -1571,8 +1809,18 @@ export function App() {
           refreshAimGuide();
         }
       } else {
-        ballRenderer.sync(curSnap.balls, Math.min(dtSeconds, 0.05));
+        const latestSnap = snapshotRef.current ?? curSnap;
+        ballRenderer.sync(latestSnap.balls, Math.min(dtSeconds, 0.05));
+        if (
+          latestSnap.phase === "AIMING" &&
+          !strikeThrustingRef.current &&
+          guideline.hasPendingTrailRefresh()
+        ) {
+          refreshAimGuide();
+        }
       }
+
+      guideline.updatePulse(elapsedSeconds);
 
       const activeSnap = snapshotRef.current ?? curSnap;
       const cueBall = getCueBall(activeSnap.balls);
@@ -1611,8 +1859,10 @@ export function App() {
 
       soundEngine.dispose();
       soundEngineRef.current = null;
-      aimGuide.dispose();
-      aimGuideRef.current = null;
+      cueRenderer.dispose();
+      cueRendererRef.current = null;
+      guideline.dispose();
+      guidelineRef.current = null;
       ballRenderer.dispose();
       ballRendererRef.current = null;
       builtTable.dispose();
@@ -1628,11 +1878,15 @@ export function App() {
       ghostRef.current = null;
       audioUnlockedRef.current = false;
       fastForwardRef.current = false;
+      strikeThrustingRef.current = false;
+      isDraggingBallRef.current = false;
     };
   }, [
     commitSnapshot,
+    handleCycleGuidelineLevel,
     handleSetCameraMode,
     handleToggleMute,
+    handleToggleShowShotTrail,
     handleUndo,
     performStrike,
     refreshAimGuide,
@@ -1675,12 +1929,25 @@ export function App() {
     phase === "AIMING" &&
     !rules.isFreeBallActive &&
     rules.ballOn.kind === "any-color";
+  const guidelinePolicy = resolveGuidelinePolicy(guidelineLevel);
+  const stunGuide = resolveStunGuideForLevel({
+    level: guidelineLevel,
+    phase,
+    awaitingFreeBall: needFreeBallPick,
+    isDraggingBall,
+    isThrusting: strikeThrusting,
+    targetDistanceMeters: aimDistanceMeters,
+    power: aimState.power,
+    table: snapshot.table,
+    physics: snapshot.physics,
+  });
   const hintText = getDynamicHint(
     snapshot,
     cameraMode,
     aimState.lockState,
     fastForwarding,
     isPointerLocked,
+    strikeThrusting,
   );
   const eyeCm = Math.round(eyeHeightMeters * 100);
   const powerPct = Math.round(aimState.power * 100);
@@ -1713,6 +1980,7 @@ export function App() {
           <button
             type="button"
             className={`mode-badge ${rules.mode === "free-table" ? "is-free" : ""}`}
+            disabled={strikeThrusting}
             onClick={() =>
               handleSetMode(rules.mode === "rule-break" ? "free-table" : "rule-break")
             }
@@ -1723,7 +1991,7 @@ export function App() {
 
           <div className="preset-label-chip">
             <span className="preset-name">{RACK_PRESET_LABELS_ZH[activePreset]}</span>
-            {activeEscapeDrill && (
+            {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
               <span className="preset-hint">{activeEscapeDrill.hint}</span>
             )}
           </div>
@@ -1769,7 +2037,7 @@ export function App() {
           <button
             type="button"
             className="hud-btn"
-            disabled={!snapshot.canUndo}
+            disabled={!snapshot.canUndo || strikeThrusting}
             onClick={handleUndo}
             title="悔杆（Z / Ctrl+Z）"
           >
@@ -1778,6 +2046,7 @@ export function App() {
           <button
             type="button"
             className="hud-btn"
+            disabled={strikeThrusting}
             onClick={handleResetRack}
             title="重新摆开当前阵型"
           >
@@ -1803,6 +2072,7 @@ export function App() {
               <button
                 type="button"
                 className={`hud-btn ${rules.mode === "rule-break" ? "is-active" : ""}`}
+                disabled={strikeThrusting}
                 onClick={() => handleSetMode("rule-break")}
               >
                 规则清台
@@ -1810,9 +2080,46 @@ export function App() {
               <button
                 type="button"
                 className={`hud-btn ${rules.mode === "free-table" ? "is-active" : ""}`}
+                disabled={strikeThrusting}
                 onClick={() => handleSetMode("free-table")}
               >
                 自由摆球
+              </button>
+            </div>
+          </section>
+
+          <section className="drawer-section">
+            <h2 className="drawer-heading">辅助线档位（G 循环切换）</h2>
+            <div className="drawer-grid">
+              {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`hud-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
+                  onClick={() => handleSetGuidelineLevel(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section className="drawer-section">
+            <h2 className="drawer-heading">上一杆轨迹残影（T 切换）</h2>
+            <div className="seg-row">
+              <button
+                type="button"
+                className={`hud-btn ${showShotTrail ? "is-active" : ""}`}
+                onClick={() => handleSetShowShotTrail(true)}
+              >
+                开启
+              </button>
+              <button
+                type="button"
+                className={`hud-btn ${!showShotTrail ? "is-active" : ""}`}
+                onClick={() => handleSetShowShotTrail(false)}
+              >
+                关闭
               </button>
             </div>
           </section>
@@ -1825,6 +2132,7 @@ export function App() {
                   key={preset}
                   type="button"
                   className={`hud-btn ${activePreset === preset ? "is-active" : ""}`}
+                  disabled={strikeThrusting}
                   onClick={() => handleLoadPreset(preset)}
                 >
                   {RACK_PRESET_LABELS_ZH[preset]}
@@ -1837,6 +2145,7 @@ export function App() {
             <h2 className="drawer-heading">经典解球训练（12 种）</h2>
             <select
               className="drawer-select"
+              disabled={strikeThrusting}
               value={isEscapeDrillId(activePreset) ? activePreset : ""}
               onChange={(event) => {
                 if (event.target.value) {
@@ -1851,7 +2160,7 @@ export function App() {
                 </option>
               ))}
             </select>
-            {activeEscapeDrill && (
+            {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
               <p className="drawer-note">参考路线：{activeEscapeDrill.hint}</p>
             )}
           </section>
@@ -1971,6 +2280,7 @@ export function App() {
               key={color}
               type="button"
               className={`chip-btn ${rules.nominatedColor === color ? "is-active" : ""}`}
+              disabled={strikeThrusting}
               onClick={() => handleNominateColor(color)}
             >
               <span className={`ball-dot ${color}`} />
@@ -1990,6 +2300,7 @@ export function App() {
               key={ball.id}
               type="button"
               className={`chip-btn ${rules.freeBallBallId === ball.id ? "is-active" : ""}`}
+              disabled={strikeThrusting}
               onClick={() => handleNominateFreeBall(ball.id)}
             >
               <span className={`ball-dot ${ball.kind}`} />
@@ -2115,6 +2426,20 @@ export function App() {
               眼高 {eyeCm}cm{railClearanceActive ? " · 贴库抬升" : ""}
             </span>
           )}
+          <span className="hud-bar-divider" aria-hidden="true" />
+          <div className="guideline-seg" role="group" aria-label="瞄准辅助线档位">
+            {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`guideline-pill-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
+                onClick={() => handleSetGuidelineLevel(opt.value)}
+                title={`辅助线：${opt.label}（快捷键 G 循环切换）`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
         <p className="hint-line">{hintText}</p>
       </footer>
@@ -2134,7 +2459,7 @@ export function App() {
             max={1}
             step={0.01}
             value={aimState.power}
-            disabled={phase !== "AIMING"}
+            disabled={phase !== "AIMING" || strikeThrusting}
             onChange={(event) => handlePowerSliderChange(Number(event.target.value))}
             onPointerUp={(event) => event.currentTarget.blur()}
           />
@@ -2143,7 +2468,7 @@ export function App() {
               <button
                 type="button"
                 className="hud-btn hud-btn-primary shot-main-btn"
-                disabled={phase !== "AIMING"}
+                disabled={phase !== "AIMING" || strikeThrusting}
                 onClick={() => {
                   unlockAudio();
                   aimControllerRef.current?.lock();
@@ -2158,7 +2483,7 @@ export function App() {
                 <button
                   type="button"
                   className="hud-btn hud-btn-primary shot-main-btn"
-                  disabled={phase !== "AIMING" || needFreeBallPick}
+                  disabled={phase !== "AIMING" || needFreeBallPick || strikeThrusting}
                   onClick={performStrike}
                 >
                   出杆
@@ -2166,6 +2491,7 @@ export function App() {
                 <button
                   type="button"
                   className="hud-btn"
+                  disabled={strikeThrusting}
                   onClick={() => {
                     aimControllerRef.current?.unlock();
                     syncAimUi();
@@ -2188,7 +2514,8 @@ export function App() {
           minTipY={cueClearanceUi.minTipY}
           elevationDeg={cueClearanceUi.elevationDeg}
           blockedBy={cueClearanceUi.blockedBy}
-          disabled={phase !== "AIMING"}
+          stunGuide={stunGuide}
+          disabled={phase !== "AIMING" || strikeThrusting}
           enableKeyboardShortcuts={false}
           sizePx={104}
           onChange={handleTipOffsetChange}
