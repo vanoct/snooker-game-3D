@@ -14,6 +14,7 @@ import type {
   CuePlacementArea,
   CuePostImpactTrail,
   CueTipOffset,
+  MatchPhase,
   PhysicsConfig,
   RackPresetId,
   SessionPhase,
@@ -28,43 +29,44 @@ import {
   coreToWorld,
 } from "./coords";
 
-export type GuidelineLevel = "novice" | "practice" | "standard" | "hardcore";
+import {
+  DEFAULT_GUIDELINE_LEVEL,
+  GUIDELINE_LEVEL_OPTIONS,
+  MATCH_GUIDELINE_LEVEL_OPTIONS,
+  STANDARD_GUIDE_MAX_METERS,
+  resolveGuidelinePolicy,
+  sanitizeMatchGuidelineLevel,
+  type GuidelineLevel,
+  type GuidelineLevelOption,
+  type GuidelinePolicy,
+  type GuidelinePolicyOptions,
+  type MatchGuidelineLevel,
+  type MatchGuidelineLevelOption,
+} from "../app/guidelinePolicy";
+
+export {
+  DEFAULT_GUIDELINE_LEVEL,
+  GUIDELINE_LEVEL_OPTIONS,
+  MATCH_GUIDELINE_LEVEL_OPTIONS,
+  STANDARD_GUIDE_MAX_METERS,
+  resolveGuidelinePolicy,
+  sanitizeMatchGuidelineLevel,
+  type GuidelineLevel,
+  type GuidelineLevelOption,
+  type GuidelinePolicy,
+  type GuidelinePolicyOptions,
+  type MatchGuidelineLevel,
+  type MatchGuidelineLevelOption,
+};
 
 export type CushionEdgeId = "top" | "bottom" | "left" | "right";
 
-export interface GuidelinePolicy {
-  readonly level: GuidelineLevel;
-  readonly primaryMaxMeters: number | null;
-  readonly showGhostBall: boolean;
-  readonly showObjectLine: boolean;
-  readonly showPocketHighlight: boolean;
-  readonly showCueTangent: boolean;
-  readonly showCushionReflect: boolean;
-  readonly showPostImpactTrail: boolean;
-  readonly showStunGuide: boolean;
-  readonly showEscapeHints: boolean;
-}
-
-export interface GuidelineLevelOption {
-  readonly value: GuidelineLevel;
-  readonly label: string;
-}
-
 export const GUIDELINE_STORAGE_KEY = "snooker3d.guidelineLevel";
 export const SHOT_TRAIL_STORAGE_KEY = "snooker3d.showShotTrail";
-export const DEFAULT_GUIDELINE_LEVEL: GuidelineLevel = "practice";
 
-export const STANDARD_GUIDE_MAX_METERS = 0.45;
 export const CUE_TANGENT_LINE_METERS = 0.36;
 export const CUSHION_REFLECT_LINE_METERS = 0.34;
 export const FALLBACK_AIM_LENGTH_METERS = 1.2;
-
-export const GUIDELINE_LEVEL_OPTIONS: readonly GuidelineLevelOption[] = [
-  { value: "novice", label: "新手" },
-  { value: "practice", label: "练习" },
-  { value: "standard", label: "标准" },
-  { value: "hardcore", label: "硬核" },
-];
 
 const ESCAPE_DRILL_HINT_CUSHIONS: Readonly<Record<string, readonly CushionEdgeId[]>> = {
   "snooker-escape": ["top", "bottom"],
@@ -150,66 +152,10 @@ export function saveShowShotTrail(show: boolean): void {
   }
 }
 
-export function resolveGuidelinePolicy(level: GuidelineLevel): GuidelinePolicy {
-  switch (level) {
-    case "novice":
-      return {
-        level: "novice",
-        primaryMaxMeters: null,
-        showGhostBall: true,
-        showObjectLine: true,
-        showPocketHighlight: true,
-        showCueTangent: false,
-        showCushionReflect: true,
-        showPostImpactTrail: true,
-        showStunGuide: true,
-        showEscapeHints: true,
-      };
-    case "practice":
-      return {
-        level: "practice",
-        primaryMaxMeters: null,
-        showGhostBall: true,
-        showObjectLine: true,
-        showPocketHighlight: true,
-        showCueTangent: true,
-        showCushionReflect: true,
-        showPostImpactTrail: false,
-        showStunGuide: true,
-        showEscapeHints: true,
-      };
-    case "standard":
-      return {
-        level: "standard",
-        primaryMaxMeters: STANDARD_GUIDE_MAX_METERS,
-        showGhostBall: true,
-        showObjectLine: false,
-        showPocketHighlight: false,
-        showCueTangent: false,
-        showCushionReflect: false,
-        showPostImpactTrail: false,
-        showStunGuide: true,
-        showEscapeHints: true,
-      };
-    case "hardcore":
-      return {
-        level: "hardcore",
-        primaryMaxMeters: 0,
-        showGhostBall: false,
-        showObjectLine: false,
-        showPocketHighlight: false,
-        showCueTangent: false,
-        showCushionReflect: false,
-        showPostImpactTrail: false,
-        showStunGuide: false,
-        showEscapeHints: false,
-      };
-  }
-}
-
 export interface ResolveStunGuideParams {
   readonly level: GuidelineLevel;
-  readonly phase: SessionPhase;
+  readonly phase: SessionPhase | MatchPhase;
+  readonly competitive?: boolean;
   readonly awaitingFreeBall: boolean;
   readonly isDraggingBall: boolean;
   readonly isThrusting: boolean;
@@ -222,7 +168,7 @@ export interface ResolveStunGuideParams {
 export function resolveStunGuideForLevel(
   params: ResolveStunGuideParams,
 ): StunGuideRecommendation | null {
-  if (!resolveGuidelinePolicy(params.level).showStunGuide) {
+  if (!resolveGuidelinePolicy(params.level, { competitive: params.competitive }).showStunGuide) {
     return null;
   }
   if (
@@ -540,8 +486,9 @@ const ESCAPE_STRIP_WIDTH_METERS = 0.022;
 
 export interface GuidelineUpdateInput {
   readonly level: GuidelineLevel;
-  readonly phase: SessionPhase;
-  readonly activePreset: RackPresetId;
+  readonly competitive?: boolean;
+  readonly phase: SessionPhase | MatchPhase;
+  readonly activePreset: RackPresetId | null;
   readonly cuePlacementArea: CuePlacementArea | null;
   readonly balls: readonly BallSnapshot[];
   readonly cueBall: BallSnapshot | null;
@@ -1079,7 +1026,8 @@ export class Guideline3D {
       input.showShotTrail &&
       policy.level !== "hardcore" &&
       input.lastShotTrail.length > 0 &&
-      input.phase !== "FRAME_OVER";
+      input.phase !== "FRAME_OVER" &&
+      input.phase !== "MATCH_OVER";
 
     if (!show) {
       for (const line of this.shotTrailLines) {
@@ -1123,9 +1071,10 @@ export class Guideline3D {
       policy.showEscapeHints &&
       input.phase === "AIMING" &&
       !input.isThrusting &&
+      input.activePreset !== null &&
       isEscapeDrillId(input.activePreset);
 
-    if (!show) {
+    if (!show || input.activePreset === null) {
       this.escapeHintsActive = false;
       for (const strip of this.escapeStrips) {
         strip.mesh.visible = false;
@@ -1244,7 +1193,7 @@ export class Guideline3D {
       return;
     }
 
-    const policy = resolveGuidelinePolicy(input.level);
+    const policy = resolveGuidelinePolicy(input.level, { competitive: input.competitive });
 
     // Layer 0.0014: previous shot trail ghosts
     this.updateLastShotTrails(input, policy);

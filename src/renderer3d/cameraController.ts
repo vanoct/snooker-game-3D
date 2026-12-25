@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { SessionPhase, TableDimensions } from "../core/types";
+import type { MatchPhase, SessionPhase, TableDimensions } from "../core/types";
 import {
   aimAngleToWorldForward,
   coreBallToWorld,
@@ -28,7 +28,7 @@ export interface CameraUpdateContext {
   } | null;
   readonly aimAngleRad: number;
   readonly table: TableDimensions;
-  readonly phase: SessionPhase;
+  readonly phase: SessionPhase | MatchPhase;
 }
 
 export interface CueLineSolveResult {
@@ -669,10 +669,13 @@ export class CameraController {
     }
 
     if (this.mode === "cue-line") {
-      const placingMinEye =
-        phase === "PLACING_CUE_BALL"
-          ? Math.max(this.eyeHeight, CUE_LINE_PLACING_MIN_EYE_HEIGHT)
-          : this.eyeHeight;
+      const shouldLiftEye =
+        phase === "PLACING_CUE_BALL" ||
+        ((phase === "FOUL_DECISION" || phase === "FRAME_OVER" || phase === "MATCH_OVER") &&
+          !hasCue);
+      const placingMinEye = shouldLiftEye
+        ? Math.max(this.eyeHeight, CUE_LINE_PLACING_MIN_EYE_HEIGHT)
+        : this.eyeHeight;
 
       const solve = computeCueLinePose(
         effectiveCue,

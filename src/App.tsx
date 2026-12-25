@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+import {
+  createSessionAdapter,
+  type LocalMatchConfig,
+  type SessionAdapter,
+  type UnifiedSessionView,
+} from "./app/sessionAdapter";
 import { createSnookerSoundEngine, type SnookerSoundEngine } from "./audio/soundEngine";
+import { ConfirmModal } from "./components/ConfirmModal";
 import { CueTipControl } from "./components/CueTipControl";
+import { MatchCornerScoreboards, MatchTopScoreBar } from "./components/MatchScoreHud";
+import { MatchSetupModal } from "./components/MatchSetupModal";
+import { MatchSummaryModal } from "./components/MatchSummaryModal";
+import { ShortcutsHelpModal } from "./components/ShortcutsHelpModal";
 import { DEFAULT_PHYSICS_CONFIG, STANDARD_TABLE_DIMENSIONS } from "./core/config";
 import { ESCAPE_DRILLS, getEscapeDrillById, isEscapeDrillId } from "./core/escapeDrills";
 import { buildTableGeometry, type TableGeometry } from "./core/pockets";
-import { createPracticeSession } from "./core/practiceSession";
 import { RACK_PRESET_LABELS_ZH } from "./core/rack";
 import {
   ballKindLabelZh,
@@ -29,10 +39,9 @@ import type {
   ColorBallKind,
   CueTipOffset,
   FoulDecisionAction,
+  MatchFoulDecisionAction,
   PracticeMode,
-  PracticeSession,
   RackPresetId,
-  SessionSnapshot,
 } from "./core/types";
 import {
   AimController,
@@ -64,6 +73,7 @@ import {
 import {
   GUIDELINE_LEVEL_OPTIONS,
   Guideline3D,
+  MATCH_GUIDELINE_LEVEL_OPTIONS,
   loadSavedGuidelineLevel,
   loadSavedShowShotTrail,
   resolveGuidelinePolicy,
@@ -95,6 +105,15 @@ const DRAG_THRESHOLD_PX = 6;
 const DEFAULT_SEED = 42;
 const FAST_FORWARD_SCALE = 3;
 const REPLAY_UI_SYNC_INTERVAL_SEC = 1 / 30;
+const TURN_TOAST_DURATION_MS = 2400;
+
+type ConfirmActionKind = "concede" | "exit-match" | null;
+
+interface ResetTurnOptions {
+  readonly recomputeAim?: boolean;
+  readonly resetDropState?: boolean;
+  readonly resetShotControls?: boolean;
+}
 
 interface ReplayUiState {
   readonly isPlaying: boolean;
@@ -222,7 +241,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 function getDynamicHint(
-  snapshot: SessionSnapshot,
+  view: UnifiedSessionView,
   cameraMode: CameraMode,
   lockState: AimState["lockState"],
   fastForwarding: boolean,
@@ -232,23 +251,36 @@ function getDynamicHint(
   if (isThrusting) {
     return "出杆击球中...";
   }
-  if (snapshot.phase === "SIMULATING") {
+  if (view.phase === "SIMULATING") {
     return fastForwarding
       ? "快进模拟中（3x）· 松开 F 恢复常速"
       : "球体运行中 · 按住 F 3x 快进 · 1/2/3 切换机位";
   }
-  if (snapshot.phase === "PLACING_CUE_BALL") {
-    return snapshot.cuePlacementArea === "d-zone"
+  if (view.phase === "PLACING_CUE_BALL") {
+    if (view.isMatch && view.match) {
+      const actor = view.match.players[view.activeActorSeat ?? view.match.activeSeat];
+      return `${actor.name} D 区摆球：移动鼠标预览位置，合法（绿）时左击放置母球`;
+    }
+    return view.cuePlacementArea === "d-zone"
       ? "D 区摆球：移动鼠标预览位置，合法（绿）时左击放置母球"
       : "自由摆球：移动鼠标至合法（绿）位置，左击放置母球";
   }
-  if (snapshot.phase === "FOUL_DECISION") {
+  if (view.phase === "FOUL_DECISION") {
+    if (view.isMatch && view.match?.pendingFoulDecision) {
+      const decider = view.match.players[view.match.pendingFoulDecision.decisionSeat];
+      return `犯规决策 · 请由 ${decider.name} 选择接手打、让对方重打、Miss 或自由球`;
+    }
     return "发生犯规 · 请在上方决策卡片选择继续、Miss 或自由球";
   }
-  if (snapshot.phase === "FRAME_OVER") {
-    return "本局已结束 · 点击「再来一局」重新开球";
+  if (view.phase === "FRAME_OVER") {
+    return view.isMatch
+      ? "本局已结束 · 请在战报弹窗选择开始下一局或返回练球"
+      : "本局已结束 · 点击「再来一局」重新开球";
   }
-  if (snapshot.rules.isFreeBallActive && snapshot.rules.freeBallBallId === null) {
+  if (view.phase === "MATCH_OVER") {
+    return "整场比赛已结束 · 请在终场战报选择再来一场或返回练球";
+  }
+  if (view.needsFreeBallPick) {
     return "自由球激活 · 请先在上方指定一颗自由球";
   }
   if (cameraMode === "cue-line") {
@@ -288,7 +320,15 @@ export function App() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const pipViewportRef = useRef<HTMLDivElement | null>(null);
 
-  const sessionRef = useRef<PracticeSession | null>(null);
+  const adapterRef = useRef<SessionAdapter | null>(null);
+  if (!adapterRef.current) {
+    adapterRef.current = createSessionAdapter({
+      seed: DEFAULT_SEED,
+      practiceMode: "rule-break",
+      practicePreset: "standard",
+      practiceGuideline: loadSavedGuidelineLevel(),
+    });
+  }
   const geometryRef = useRef<TableGeometry | null>(null);
   const sceneManagerRef = useRef<SceneManager | null>(null);
   const builtTableRef = useRef<BuiltTable3D | null>(null);
@@ -300,7 +340,10 @@ export function App() {
   const aimControllerRef = useRef<AimController | null>(null);
   const soundEngineRef = useRef<SnookerSoundEngine | null>(null);
 
-  const snapshotRef = useRef<SessionSnapshot | null>(null);
+  const [view, setView] = useState<UnifiedSessionView>(() =>
+    adapterRef.current!.getView(),
+  );
+  const viewRef = useRef<UnifiedSessionView>(view);
   const ghostRef = useRef<GhostPlacementState | null>(null);
   const pointerSessionRef = useRef<PointerSession | null>(null);
   const shiftDownRef = useRef<boolean>(false);
@@ -333,19 +376,11 @@ export function App() {
     speed: DEFAULT_REPLAY_SPEED,
   });
   const helpOpenRef = useRef<boolean>(false);
+  const setupOpenRef = useRef<boolean>(false);
+  const confirmActionRef = useRef<ConfirmActionKind>(null);
+  const fullModalOpenRef = useRef<boolean>(false);
+  const turnToastTimerRef = useRef<number | null>(null);
 
-  const initialSession = useRef<PracticeSession | null>(null);
-  if (!initialSession.current) {
-    initialSession.current = createPracticeSession({
-      seed: DEFAULT_SEED,
-      mode: "rule-break",
-      preset: "standard",
-    });
-  }
-
-  const [snapshot, setSnapshot] = useState<SessionSnapshot>(() =>
-    initialSession.current!.getSnapshot(),
-  );
   const [aimState, setAimState] = useState<AimState>(() => ({
     angleRad: 0,
     power: 0.5,
@@ -357,7 +392,7 @@ export function App() {
   const [postShotPolicy, setPostShotPolicy] = useState<PostShotCameraPolicy>("keep-eye");
   const [showShotPip, setShowShotPip] = useState<boolean>(true);
   const [guidelineLevel, setGuidelineLevel] = useState<GuidelineLevel>(() =>
-    loadSavedGuidelineLevel(),
+    adapterRef.current!.getGuidelineLevel(),
   );
   const guidelineLevelRef = useRef<GuidelineLevel>(guidelineLevel);
   guidelineLevelRef.current = guidelineLevel;
@@ -382,6 +417,10 @@ export function App() {
   drawerOpenRef.current = drawerOpen;
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
   helpOpenRef.current = helpOpen;
+  const [setupOpen, setSetupOpen] = useState<boolean>(false);
+  setupOpenRef.current = setupOpen;
+  const [confirmAction, setConfirmAction] = useState<ConfirmActionKind>(null);
+  confirmActionRef.current = confirmAction;
   const [hasReplayRecord, setHasReplayRecord] = useState<boolean>(false);
   const [isReplayActive, setIsReplayActive] = useState<boolean>(false);
   isReplayActiveRef.current = isReplayActive;
@@ -390,10 +429,39 @@ export function App() {
   const [volume, setVolume] = useState<number>(0.75);
   const [fastForwarding, setFastForwarding] = useState<boolean>(false);
   const [showOutcomeToast, setShowOutcomeToast] = useState<boolean>(false);
+  const [turnToastText, setTurnToastText] = useState<string | null>(null);
   const [isPointerLocked, setIsPointerLocked] = useState<boolean>(false);
   const [cueClearanceUi, setCueClearanceUi] =
     useState<CueClearanceUiState>(DEFAULT_CUE_CLEARANCE_UI);
   const cueClearanceUiRef = useRef<CueClearanceUiState>(DEFAULT_CUE_CLEARANCE_UI);
+
+  fullModalOpenRef.current =
+    setupOpen ||
+    confirmAction !== null ||
+    helpOpen ||
+    (view.isMatch && view.isFrameEnded && !isReplayActive);
+
+  const clearTurnToast = useCallback((): void => {
+    if (turnToastTimerRef.current !== null) {
+      window.clearTimeout(turnToastTimerRef.current);
+      turnToastTimerRef.current = null;
+    }
+    setTurnToastText(null);
+  }, []);
+
+  const showTurnSwitchToast = useCallback(
+    (nextPlayerName: string): void => {
+      if (turnToastTimerRef.current !== null) {
+        window.clearTimeout(turnToastTimerRef.current);
+      }
+      setTurnToastText(`换手 · 轮到 ${nextPlayerName} 击球`);
+      turnToastTimerRef.current = window.setTimeout(() => {
+        turnToastTimerRef.current = null;
+        setTurnToastText(null);
+      }, TURN_TOAST_DURATION_MS);
+    },
+    [],
+  );
 
   const syncCueClearanceUi = useCallback((next: CueClearanceUiState): void => {
     const prev = cueClearanceUiRef.current;
@@ -451,16 +519,17 @@ export function App() {
   const refreshAimGuide = useCallback((): void => {
     const guideline = guidelineRef.current;
     const cueRenderer = cueRendererRef.current;
-    const session = sessionRef.current;
-    const snap = snapshotRef.current;
+    const adapter = adapterRef.current;
+    const curView = viewRef.current;
     const aim = aimControllerRef.current;
-    if (!guideline || !cueRenderer || !session || !snap || !aim) {
+    if (!guideline || !cueRenderer || !adapter || !curView || !aim) {
       return;
     }
 
     const curAim = aim.getState();
-    const cueBall = getCueBall(snap.balls);
-    const isAimingCue = snap.phase === "AIMING" && cueBall !== null && !cueBall.potted;
+    const cueBall = getCueBall(curView.balls);
+    const isAimingCue =
+      curView.phase === "AIMING" && cueBall !== null && !cueBall.potted;
     const thrusting = strikeThrustingRef.current || cueRenderer.isThrusting();
     let effectiveTipOffset = curAim.tipOffset;
     let cueElevationRad = 1.8 * (Math.PI / 180);
@@ -470,10 +539,10 @@ export function App() {
       const clearance = computeCueClearance({
         cueBall,
         aimAngleRad: curAim.angleRad,
-        balls: snap.balls,
-        table: snap.table,
+        balls: curView.balls,
+        table: curView.table,
         tipOffset: curAim.tipOffset,
-        maxTipOffsetRatio: snap.physics.maxTipOffsetRatio,
+        maxTipOffsetRatio: curView.physics.maxTipOffsetRatio,
         pullbackMeters,
       });
       cueElevationRad = clearance.elevationRad;
@@ -496,7 +565,7 @@ export function App() {
     }
 
     const preview =
-      isAimingCue && cueBall ? session.computeAimPreview(curAim.angleRad) : null;
+      isAimingCue && cueBall ? adapter.computeAimPreview(curAim.angleRad) : null;
 
     syncAimDistanceUi(
       preview && preview.hit.kind === "ball" ? preview.travelDistance : null,
@@ -504,19 +573,20 @@ export function App() {
 
     guideline.update({
       level: guidelineLevelRef.current,
-      phase: snap.phase,
-      activePreset: snap.activePreset,
-      cuePlacementArea: snap.cuePlacementArea,
-      balls: snap.balls,
+      competitive: curView.isMatch,
+      phase: curView.phase,
+      activePreset: curView.activePreset,
+      cuePlacementArea: curView.cuePlacementArea,
+      balls: curView.balls,
       cueBall,
       aimAngleRad: curAim.angleRad,
       power: curAim.power,
       tipOffset: effectiveTipOffset,
       lockState: curAim.lockState,
       aimPreview: preview,
-      lastShotTrail: snap.lastShotTrail,
+      lastShotTrail: curView.lastShotTrail,
       showShotTrail: showShotTrailRef.current,
-      shotCount: snap.shotCount,
+      shotCount: curView.shotCount,
       isDraggingBall: isDraggingBallRef.current,
       isThrusting: thrusting,
       ghostPlacement: ghostRef.current,
@@ -525,8 +595,8 @@ export function App() {
     if (!cueRenderer.isAnimatingStrike()) {
       const showCue = isAimingCue && cueBall !== null && !(ghostRef.current?.visible);
       if (showCue && cueBall) {
-        const maxOffsetMeters = snap.table.ballRadius * snap.physics.maxTipOffsetRatio;
-        const yTipMeters = snap.table.ballRadius + effectiveTipOffset.y * maxOffsetMeters;
+        const maxOffsetMeters = curView.table.ballRadius * curView.physics.maxTipOffsetRatio;
+        const yTipMeters = curView.table.ballRadius + effectiveTipOffset.y * maxOffsetMeters;
         cueRenderer.setAimPose({
           cueBallX: cueBall.x,
           cueBallY: cueBall.y,
@@ -543,15 +613,19 @@ export function App() {
     }
   }, [syncAimDistanceUi, syncAimUi, syncCueClearanceUi]);
 
-  const commitSnapshot = useCallback(
-    (nextSnap: SessionSnapshot, resetAimAngle = false): void => {
-      snapshotRef.current = nextSnap;
-      setSnapshot(nextSnap);
-      if (nextSnap.phase !== "AIMING") {
+  const commitView = useCallback(
+    (nextView: UnifiedSessionView, resetAimAngle = false): void => {
+      viewRef.current = nextView;
+      setView(nextView);
+      if (guidelineLevelRef.current !== nextView.guidelineLevel) {
+        guidelineLevelRef.current = nextView.guidelineLevel;
+        setGuidelineLevel(nextView.guidelineLevel);
+      }
+      if (nextView.phase !== "AIMING") {
         exitPointerLockRef.current?.();
       }
       if (resetAimAngle && aimControllerRef.current) {
-        const angle = computeInitialAimAngle(nextSnap);
+        const angle = computeInitialAimAngle(nextView);
         aimControllerRef.current.forceSetAngle(angle);
         aimControllerRef.current.unlock();
         syncAimUi();
@@ -561,27 +635,59 @@ export function App() {
     [refreshAimGuide, syncAimUi],
   );
 
+  const resetTurnControls = useCallback(
+    (nextView: UnifiedSessionView, options: ResetTurnOptions = {}): void => {
+      const {
+        recomputeAim = true,
+        resetDropState = false,
+        resetShotControls = true,
+      } = options;
+      exitPointerLockRef.current?.();
+      cancelPointerSessionRef.current?.();
+      ghostRef.current = null;
+      if (resetDropState) {
+        ballRendererRef.current?.resetDropState();
+      }
+      ballRendererRef.current?.sync(nextView.balls, 0);
+
+      const aim = aimControllerRef.current;
+      if (aim) {
+        if (resetShotControls) {
+          aim.resetAfterShot();
+        } else {
+          aim.unlock();
+        }
+        if (recomputeAim && nextView.balls.some((b) => b.kind === "cue" && !b.potted)) {
+          aim.forceSetAngle(computeInitialAimAngle(nextView));
+        }
+      }
+
+      viewRef.current = nextView;
+      setView(nextView);
+      if (guidelineLevelRef.current !== nextView.guidelineLevel) {
+        guidelineLevelRef.current = nextView.guidelineLevel;
+        setGuidelineLevel(nextView.guidelineLevel);
+      }
+      syncAimUi();
+      refreshAimGuide();
+    },
+    [refreshAimGuide, syncAimUi],
+  );
+
   const performStrike = useCallback((): void => {
-    const session = sessionRef.current;
+    const adapter = adapterRef.current;
     const aim = aimControllerRef.current;
     const cueRenderer = cueRendererRef.current;
-    const snap = snapshotRef.current;
-    if (!session || !aim || !cueRenderer || !snap || snap.phase !== "AIMING") {
+    const curView = viewRef.current;
+    if (!adapter || !aim || !cueRenderer || !curView.canStrike) {
       return;
     }
     if (strikeThrustingRef.current || cueRenderer.isThrusting()) {
       return;
     }
-    if (
-      snap.rules.mode === "rule-break" &&
-      snap.rules.isFreeBallActive &&
-      snap.rules.freeBallBallId === null
-    ) {
-      return;
-    }
 
     const curAimForStrike = aim.getState();
-    const cueBallForStrike = getCueBall(snap.balls);
+    const cueBallForStrike = getCueBall(curView.balls);
     if (!cueBallForStrike || cueBallForStrike.potted) {
       return;
     }
@@ -589,10 +695,10 @@ export function App() {
     const strikeClearance = computeCueClearance({
       cueBall: cueBallForStrike,
       aimAngleRad: curAimForStrike.angleRad,
-      balls: snap.balls,
-      table: snap.table,
+      balls: curView.balls,
+      table: curView.table,
       tipOffset: curAimForStrike.tipOffset,
-      maxTipOffsetRatio: snap.physics.maxTipOffsetRatio,
+      maxTipOffsetRatio: curView.physics.maxTipOffsetRatio,
       pullbackMeters: computePullbackMeters(
         curAimForStrike.power,
         curAimForStrike.lockState,
@@ -612,12 +718,12 @@ export function App() {
     });
 
     const strikeInput = aim.buildStrikeInput(
-      snap.rules.mode === "rule-break" &&
-        !snap.rules.isFreeBallActive &&
-        snap.rules.ballOn.kind === "any-color" &&
-        snap.rules.nominationSource === "manual" &&
-        snap.rules.nominatedColor
-        ? snap.rules.nominatedColor
+      curView.isCompetitive &&
+        !curView.isFreeBallActive &&
+        curView.ballOn.kind === "any-color" &&
+        curView.nominationSource === "manual" &&
+        curView.nominatedColor
+        ? curView.nominatedColor
         : undefined,
     );
     if (!strikeInput) {
@@ -625,7 +731,7 @@ export function App() {
     }
 
     const tipOffset = strikeInput.tipOffset ?? { x: 0, y: 0 };
-    const maxOffsetMeters = snap.table.ballRadius * snap.physics.maxTipOffsetRatio;
+    const maxOffsetMeters = curView.table.ballRadius * curView.physics.maxTipOffsetRatio;
     const frozenPose: CueStrikePose = {
       cueBallX: cueBallForStrike.x,
       cueBallY: cueBallForStrike.y,
@@ -634,12 +740,14 @@ export function App() {
       tipOffset,
       lockState: curAimForStrike.lockState,
       elevationRad: strikeClearance.elevationRad,
-      yTipMeters: snap.table.ballRadius + tipOffset.y * maxOffsetMeters,
+      yTipMeters: curView.table.ballRadius + tipOffset.y * maxOffsetMeters,
     };
 
+    const strikeEpoch = adapter.getEpoch();
     unlockAudio();
     cancelPointerSessionRef.current?.();
     exitPointerLockRef.current?.();
+    clearTurnToast();
     setShowOutcomeToast(false);
     ghostRef.current = null;
 
@@ -647,25 +755,28 @@ export function App() {
       strikeThrustingRef.current = false;
       setStrikeThrusting(false);
 
-      const liveSession = sessionRef.current;
-      if (!liveSession) {
+      const liveAdapter = adapterRef.current;
+      if (!liveAdapter || liveAdapter.getEpoch() !== strikeEpoch) {
         return;
       }
-      const preStrikeSnap = liveSession.getSnapshot();
+      const preStrikeView = liveAdapter.getView();
+      const applied = liveAdapter.applyStrike(strikeInput, strikeEpoch);
+      if (!applied) {
+        return;
+      }
       lastReplayRecordRef.current = createShotReplayRecord(
-        preStrikeSnap.balls,
+        preStrikeView.balls,
         strikeInput,
-        preStrikeSnap.table,
-        preStrikeSnap.physics,
+        preStrikeView.table,
+        preStrikeView.physics,
       );
       setHasReplayRecord(true);
-      liveSession.strike(strikeInput);
       // Drain the queued cue_strike event on the exact impact frame so audio & visual sync with zero double-trigger
-      const impactSnap = liveSession.step(0, 1);
-      soundEngineRef.current?.playEvents(impactSnap.recentEvents);
+      const impactView = liveAdapter.step(0, 1);
+      soundEngineRef.current?.playEvents(impactView.recentEvents);
       cameraControllerRef.current?.notifyShotStarted(strikeInput.angleRad);
-      snapshotRef.current = impactSnap;
-      setSnapshot(impactSnap);
+      viewRef.current = impactView;
+      setView(impactView);
       guidelineRef.current?.invalidateTrailCache();
       refreshAimGuide();
       syncCameraUi();
@@ -676,7 +787,7 @@ export function App() {
       setStrikeThrusting(true);
       refreshAimGuide();
     }
-  }, [refreshAimGuide, syncAimUi, syncCameraUi, syncCueClearanceUi, unlockAudio]);
+  }, [clearTurnToast, refreshAimGuide, syncAimUi, syncCameraUi, syncCueClearanceUi, unlockAudio]);
 
   const clearReplayRecord = useCallback((): void => {
     lastReplayRecordRef.current = null;
@@ -685,7 +796,7 @@ export function App() {
 
   const enterReplay = useCallback((): void => {
     const record = lastReplayRecordRef.current;
-    const snap = snapshotRef.current;
+    const curView = viewRef.current;
     const ballRenderer = ballRendererRef.current;
     const cam = cameraControllerRef.current;
     const guideline = guidelineRef.current;
@@ -693,8 +804,7 @@ export function App() {
     if (
       !record ||
       isReplayActiveRef.current ||
-      !snap ||
-      snap.phase === "SIMULATING" ||
+      curView.phase === "SIMULATING" ||
       strikeThrustingRef.current ||
       !ballRenderer ||
       !cam ||
@@ -711,9 +821,14 @@ export function App() {
     setDrawerOpen(false);
     helpOpenRef.current = false;
     setHelpOpen(false);
+    setupOpenRef.current = false;
+    setSetupOpen(false);
+    confirmActionRef.current = null;
+    setConfirmAction(null);
     fastForwardRef.current = false;
     setFastForwarding(false);
     ghostRef.current = null;
+    clearTurnToast();
     setShowOutcomeToast(false);
 
     cueRenderer.cancelAnimation();
@@ -743,7 +858,7 @@ export function App() {
     ballRenderer.sync(initialState.balls, 0);
     setIsReplayActive(true);
     setReplayUi(toReplayUiState(initialState));
-  }, [syncCameraUi, unlockAudio]);
+  }, [clearTurnToast, syncCameraUi, unlockAudio]);
 
   const exitReplay = useCallback((): void => {
     if (!isReplayActiveRef.current && !replayPlayerRef.current) {
@@ -780,11 +895,11 @@ export function App() {
       syncCameraUi();
     }
 
-    const liveSnap = snapshotRef.current;
+    const liveView = viewRef.current;
     const ballRenderer = ballRendererRef.current;
-    if (liveSnap && ballRenderer) {
+    if (ballRenderer) {
       ballRenderer.resetDropState();
-      ballRenderer.sync(liveSnap.balls, 0);
+      ballRenderer.sync(liveView.balls, 0);
     }
 
     if (guidelineRef.current) {
@@ -884,6 +999,180 @@ export function App() {
     setHelpOpen(false);
   }, []);
 
+  const handleOpenMatchSetup = useCallback((): void => {
+    if (strikeThrustingRef.current || isReplayActiveRef.current) {
+      return;
+    }
+    unlockAudio();
+    exitPointerLockRef.current?.();
+    cancelPointerSessionRef.current?.();
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    helpOpenRef.current = false;
+    setHelpOpen(false);
+    setupOpenRef.current = true;
+    setSetupOpen(true);
+  }, [unlockAudio]);
+
+  const handleCloseMatchSetup = useCallback((): void => {
+    setupOpenRef.current = false;
+    setSetupOpen(false);
+  }, []);
+
+  const handleStartLocalMatch = useCallback(
+    (config: LocalMatchConfig): void => {
+      const adapter = adapterRef.current;
+      const cam = cameraControllerRef.current;
+      if (!adapter || !cam) {
+        return;
+      }
+      unlockAudio();
+      exitReplay();
+      setupOpenRef.current = false;
+      setSetupOpen(false);
+      confirmActionRef.current = null;
+      setConfirmAction(null);
+      drawerOpenRef.current = false;
+      setDrawerOpen(false);
+      cueRendererRef.current?.cancelAnimation();
+      guidelineRef.current?.invalidateTrailCache();
+      clearReplayRecord();
+      clearTurnToast();
+      setShowOutcomeToast(false);
+      fastForwardRef.current = false;
+      setFastForwarding(false);
+
+      const nextView = adapter.startLocalMatch(config);
+      cam.notifyShotSettled();
+      resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
+      syncCameraUi();
+    },
+    [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio],
+  );
+
+  const handleExitToPractice = useCallback((): void => {
+    const adapter = adapterRef.current;
+    const cam = cameraControllerRef.current;
+    if (!adapter || !cam) {
+      return;
+    }
+    unlockAudio();
+    exitReplay();
+    confirmActionRef.current = null;
+    setConfirmAction(null);
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    cueRendererRef.current?.cancelAnimation();
+    guidelineRef.current?.invalidateTrailCache();
+    clearReplayRecord();
+    clearTurnToast();
+    setShowOutcomeToast(false);
+    fastForwardRef.current = false;
+    setFastForwarding(false);
+
+    const nextView = adapter.exitMatchToPractice();
+    cam.notifyShotSettled();
+    resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
+    syncCameraUi();
+  }, [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio]);
+
+  const handleRequestExitMatch = useCallback((): void => {
+    const curView = viewRef.current;
+    if (!curView.isMatch || curView.isFrameEnded) {
+      handleExitToPractice();
+      return;
+    }
+    exitPointerLockRef.current?.();
+    cancelPointerSessionRef.current?.();
+    confirmActionRef.current = "exit-match";
+    setConfirmAction("exit-match");
+  }, [handleExitToPractice]);
+
+  const handleRequestConcede = useCallback((): void => {
+    if (!viewRef.current.canConcede || strikeThrustingRef.current || isReplayActiveRef.current) {
+      return;
+    }
+    exitPointerLockRef.current?.();
+    cancelPointerSessionRef.current?.();
+    confirmActionRef.current = "concede";
+    setConfirmAction("concede");
+  }, []);
+
+  const handleConfirmAction = useCallback((): void => {
+    const kind = confirmActionRef.current;
+    confirmActionRef.current = null;
+    setConfirmAction(null);
+    if (kind === "exit-match") {
+      handleExitToPractice();
+      return;
+    }
+    if (kind === "concede") {
+      const adapter = adapterRef.current;
+      const cam = cameraControllerRef.current;
+      if (!adapter || !cam) {
+        return;
+      }
+      if (adapter.concedeFrame()) {
+        cueRendererRef.current?.cancelAnimation();
+        guidelineRef.current?.invalidateTrailCache();
+        clearReplayRecord();
+        clearTurnToast();
+        setShowOutcomeToast(false);
+        cam.notifyShotSettled();
+        resetTurnControls(adapter.getView(), { recomputeAim: false, resetDropState: false });
+        syncCameraUi();
+      }
+    }
+  }, [clearReplayRecord, clearTurnToast, handleExitToPractice, resetTurnControls, syncCameraUi]);
+
+  const handleCancelConfirm = useCallback((): void => {
+    confirmActionRef.current = null;
+    setConfirmAction(null);
+  }, []);
+
+  const handleStartNextFrame = useCallback((): void => {
+    const adapter = adapterRef.current;
+    const cam = cameraControllerRef.current;
+    if (!adapter || !cam) {
+      return;
+    }
+    if (!adapter.startNextFrame()) {
+      return;
+    }
+    unlockAudio();
+    exitReplay();
+    cueRendererRef.current?.cancelAnimation();
+    guidelineRef.current?.invalidateTrailCache();
+    clearReplayRecord();
+    clearTurnToast();
+    setShowOutcomeToast(false);
+    cam.notifyShotSettled();
+    resetTurnControls(adapter.getView(), { recomputeAim: true, resetDropState: true });
+    syncCameraUi();
+  }, [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio]);
+
+  const handleRematch = useCallback((): void => {
+    const adapter = adapterRef.current;
+    const cam = cameraControllerRef.current;
+    if (!adapter || !cam) {
+      return;
+    }
+    const nextView = adapter.restartMatch();
+    if (!nextView) {
+      return;
+    }
+    unlockAudio();
+    exitReplay();
+    cueRendererRef.current?.cancelAnimation();
+    guidelineRef.current?.invalidateTrailCache();
+    clearReplayRecord();
+    clearTurnToast();
+    setShowOutcomeToast(false);
+    cam.notifyShotSettled();
+    resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
+    syncCameraUi();
+  }, [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio]);
+
   const handleSetCameraMode = useCallback(
     (nextMode: CameraMode): void => {
       const cam = cameraControllerRef.current;
@@ -892,13 +1181,13 @@ export function App() {
       }
       cam.setMode(nextMode);
       syncCameraUi();
-      const snap = snapshotRef.current;
+      const curView = viewRef.current;
       const aim = aimControllerRef.current;
       if (
         !isReplayActiveRef.current &&
-        !helpOpenRef.current &&
+        !fullModalOpenRef.current &&
         nextMode === "cue-line" &&
-        snap?.phase === "AIMING" &&
+        curView.phase === "AIMING" &&
         !strikeThrustingRef.current &&
         aim?.getState().lockState === "unlocked"
       ) {
@@ -914,61 +1203,55 @@ export function App() {
     if (strikeThrustingRef.current || isReplayActiveRef.current) {
       return;
     }
-    const session = sessionRef.current;
-    const ballRenderer = ballRendererRef.current;
-    const aim = aimControllerRef.current;
+    const adapter = adapterRef.current;
     const cam = cameraControllerRef.current;
-    if (!session || !aim || !cam) {
+    if (!adapter || !cam || adapter.getMode() !== "practice") {
+      return;
+    }
+    const nextView = adapter.resetPracticeRack();
+    if (!nextView) {
       return;
     }
     unlockAudio();
-    cancelPointerSessionRef.current?.();
     cueRendererRef.current?.cancelAnimation();
     guidelineRef.current?.invalidateTrailCache();
     clearReplayRecord();
+    clearTurnToast();
     setShowOutcomeToast(false);
-    const nextSnap = session.resetRack();
-    ballRenderer?.resetDropState();
-    ballRenderer?.sync(nextSnap.balls, 0);
-    aim.resetAfterShot();
     cam.notifyShotSettled();
-    commitSnapshot(nextSnap, true);
-    syncAimUi();
+    resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
     syncCameraUi();
-  }, [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
+  }, [clearReplayRecord, clearTurnToast, resetTurnControls, syncCameraUi, unlockAudio]);
 
   const handleLoadPreset = useCallback(
     (preset: RackPresetId): void => {
       if (strikeThrustingRef.current || isReplayActiveRef.current) {
         return;
       }
-      const session = sessionRef.current;
-      const ballRenderer = ballRendererRef.current;
-      const aim = aimControllerRef.current;
+      const adapter = adapterRef.current;
       const cam = cameraControllerRef.current;
-      if (!session || !aim || !cam) {
+      if (!adapter || !cam || adapter.getMode() !== "practice") {
+        return;
+      }
+      // Escape drills strictly run under rule-break with fixed cue ball entering AIMING directly
+      if (isEscapeDrillId(preset) && adapter.getView().practiceMode !== "rule-break") {
+        adapter.setPracticeMode("rule-break");
+      }
+      const nextView = adapter.loadPracticePreset(preset);
+      if (!nextView) {
         return;
       }
       unlockAudio();
-      cancelPointerSessionRef.current?.();
       cueRendererRef.current?.cancelAnimation();
       guidelineRef.current?.invalidateTrailCache();
       clearReplayRecord();
+      clearTurnToast();
       setShowOutcomeToast(false);
-      // Escape drills strictly run under rule-break with fixed cue ball entering AIMING directly
-      if (isEscapeDrillId(preset) && session.getSnapshot().rules.mode !== "rule-break") {
-        session.setMode("rule-break");
-      }
-      const nextSnap = session.loadPreset(preset);
-      ballRenderer?.resetDropState();
-      ballRenderer?.sync(nextSnap.balls, 0);
-      aim.resetAfterShot();
       cam.notifyShotSettled();
-      commitSnapshot(nextSnap, true);
-      syncAimUi();
+      resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
       syncCameraUi();
     },
-    [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio],
+    [clearReplayRecord, clearTurnToast, resetTurnControls, syncCameraUi, unlockAudio],
   );
 
   const handleSetMode = useCallback(
@@ -976,10 +1259,12 @@ export function App() {
       if (strikeThrustingRef.current || isReplayActiveRef.current) {
         return;
       }
-      const session = sessionRef.current;
-      const ballRenderer = ballRendererRef.current;
-      const aim = aimControllerRef.current;
-      if (!session || !aim) {
+      const adapter = adapterRef.current;
+      if (!adapter || adapter.getMode() !== "practice") {
+        return;
+      }
+      const nextView = adapter.setPracticeMode(nextMode);
+      if (!nextView) {
         return;
       }
       unlockAudio();
@@ -987,28 +1272,28 @@ export function App() {
       cueRendererRef.current?.cancelAnimation();
       guidelineRef.current?.invalidateTrailCache();
       clearReplayRecord();
+      clearTurnToast();
       setShowOutcomeToast(false);
-      const nextSnap = session.setMode(nextMode);
-      ballRenderer?.sync(nextSnap.balls, 0);
-      aim.unlock();
-      commitSnapshot(nextSnap, false);
+      ballRendererRef.current?.sync(nextView.balls, 0);
+      aimControllerRef.current?.unlock();
+      commitView(nextView, false);
       syncAimUi();
     },
-    [clearReplayRecord, commitSnapshot, syncAimUi, unlockAudio],
+    [clearReplayRecord, clearTurnToast, commitView, syncAimUi, unlockAudio],
   );
 
   const handleUndo = useCallback((): void => {
     if (strikeThrustingRef.current || isReplayActiveRef.current) {
       return;
     }
-    const session = sessionRef.current;
+    const adapter = adapterRef.current;
     const ballRenderer = ballRendererRef.current;
     const aim = aimControllerRef.current;
     const cam = cameraControllerRef.current;
-    if (!session || !aim || !cam) {
+    if (!adapter || !aim || !cam || adapter.getMode() !== "practice") {
       return;
     }
-    const result = session.undo();
+    const result = adapter.undo();
     if (!result) {
       return;
     }
@@ -1017,15 +1302,17 @@ export function App() {
     cueRendererRef.current?.cancelAnimation();
     guidelineRef.current?.invalidateTrailCache();
     clearReplayRecord();
+    clearTurnToast();
     setShowOutcomeToast(false);
+    const nextView = adapter.getView();
     ballRenderer?.resetDropState();
-    ballRenderer?.sync(result.snapshot.balls, 0);
+    ballRenderer?.sync(nextView.balls, 0);
     aim.restoreFromUndo(result.restoredShot);
     cam.notifyShotSettled();
-    commitSnapshot(result.snapshot, false);
+    commitView(nextView, false);
     syncAimUi();
     syncCameraUi();
-  }, [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
+  }, [clearReplayRecord, clearTurnToast, commitView, syncAimUi, syncCameraUi, unlockAudio]);
 
   const handleTipOffsetChange = useCallback(
     (next: CueTipOffset): void => {
@@ -1063,22 +1350,40 @@ export function App() {
 
   const handleSetGuidelineLevel = useCallback(
     (nextLevel: GuidelineLevel): void => {
-      guidelineLevelRef.current = nextLevel;
-      setGuidelineLevel(nextLevel);
-      saveGuidelineLevel(nextLevel);
+      const adapter = adapterRef.current;
+      if (!adapter) {
+        return;
+      }
+      const appliedLevel = adapter.setGuidelineLevel(nextLevel);
+      guidelineLevelRef.current = appliedLevel;
+      setGuidelineLevel(appliedLevel);
+      if (adapter.getMode() === "practice") {
+        saveGuidelineLevel(appliedLevel);
+      }
+      const nextView = adapter.getView();
+      viewRef.current = nextView;
+      setView(nextView);
       refreshAimGuide();
     },
     [refreshAimGuide],
   );
 
   const handleCycleGuidelineLevel = useCallback((): void => {
-    const idx = GUIDELINE_LEVEL_OPTIONS.findIndex(
-      (opt) => opt.value === guidelineLevelRef.current,
-    );
-    const next =
-      GUIDELINE_LEVEL_OPTIONS[(idx + 1) % GUIDELINE_LEVEL_OPTIONS.length].value;
-    handleSetGuidelineLevel(next);
-  }, [handleSetGuidelineLevel]);
+    const adapter = adapterRef.current;
+    if (!adapter) {
+      return;
+    }
+    const appliedLevel = adapter.cycleGuidelineLevel();
+    guidelineLevelRef.current = appliedLevel;
+    setGuidelineLevel(appliedLevel);
+    if (adapter.getMode() === "practice") {
+      saveGuidelineLevel(appliedLevel);
+    }
+    const nextView = adapter.getView();
+    viewRef.current = nextView;
+    setView(nextView);
+    refreshAimGuide();
+  }, [refreshAimGuide]);
 
   const handleSetShowShotTrail = useCallback(
     (show: boolean): void => {
@@ -1159,15 +1464,15 @@ export function App() {
       if (strikeThrustingRef.current) {
         return;
       }
-      const session = sessionRef.current;
-      if (!session) {
+      const adapter = adapterRef.current;
+      if (!adapter) {
         return;
       }
-      if (session.nominateColor(color)) {
-        commitSnapshot(session.getSnapshot(), false);
+      if (adapter.nominateColor(color)) {
+        commitView(adapter.getView(), false);
       }
     },
-    [commitSnapshot],
+    [commitView],
   );
 
   const handleNominateFreeBall = useCallback(
@@ -1175,15 +1480,15 @@ export function App() {
       if (strikeThrustingRef.current) {
         return;
       }
-      const session = sessionRef.current;
-      if (!session) {
+      const adapter = adapterRef.current;
+      if (!adapter) {
         return;
       }
-      if (session.nominateFreeBall(ballId)) {
-        commitSnapshot(session.getSnapshot(), false);
+      if (adapter.nominateFreeBall(ballId)) {
+        commitView(adapter.getView(), false);
       }
     },
-    [commitSnapshot],
+    [commitView],
   );
 
   const handleResolveFoul = useCallback(
@@ -1191,72 +1496,94 @@ export function App() {
       if (isReplayActiveRef.current) {
         return;
       }
-      const session = sessionRef.current;
+      const adapter = adapterRef.current;
       const ballRenderer = ballRendererRef.current;
-      if (!session) {
+      if (!adapter) {
         return;
       }
-      if (session.resolveFoulDecision(action)) {
+      if (adapter.resolvePracticeFoul(action)) {
         if (action === "miss") {
           clearReplayRecord();
         }
+        clearTurnToast();
         setShowOutcomeToast(false);
-        const nextSnap = session.getSnapshot();
-        ballRenderer?.sync(nextSnap.balls, 0);
-        commitSnapshot(nextSnap, action === "miss");
+        const nextView = adapter.getView();
+        ballRenderer?.sync(nextView.balls, 0);
+        commitView(nextView, action === "miss");
       }
     },
-    [clearReplayRecord, commitSnapshot],
+    [clearReplayRecord, clearTurnToast, commitView],
+  );
+
+  const handleResolveMatchFoul = useCallback(
+    (action: MatchFoulDecisionAction): void => {
+      if (isReplayActiveRef.current) {
+        return;
+      }
+      const adapter = adapterRef.current;
+      if (!adapter) {
+        return;
+      }
+      if (adapter.chooseMatchFoulDecision(action)) {
+        if (action === "miss") {
+          clearReplayRecord();
+        }
+        clearTurnToast();
+        setShowOutcomeToast(false);
+        const nextView = adapter.getView();
+        resetTurnControls(nextView, {
+          recomputeAim: nextView.phase === "AIMING",
+          resetDropState: action === "miss",
+        });
+      }
+    },
+    [clearReplayRecord, clearTurnToast, resetTurnControls],
   );
 
   const handleReturnPottedBall = useCallback(
     (ballId: number): void => {
-      const session = sessionRef.current;
+      const adapter = adapterRef.current;
       const geometry = geometryRef.current;
       const ballRenderer = ballRendererRef.current;
-      const snap = snapshotRef.current;
-      if (!session || !geometry || !snap || snap.rules.mode !== "free-table") {
+      const curView = viewRef.current;
+      if (!adapter || !geometry || !curView.canDragBalls) {
         return;
       }
-      if (snap.phase !== "AIMING") {
-        return;
-      }
-      const mutableBalls = snap.balls.map((b) => ({ ...b, quat: { ...b.quat } }));
+      const mutableBalls = curView.balls.map((b) => ({ ...b, quat: { ...b.quat } }));
       const pos = findLegalTablePlacement(
         ballId,
-        snap.table.width * 0.5,
-        snap.table.height * 0.5,
+        curView.table.width * 0.5,
+        curView.table.height * 0.5,
         mutableBalls,
-        snap.table,
+        curView.table,
         geometry,
-        snap.physics.pocketFallPullMargin,
+        curView.physics.pocketFallPullMargin,
       );
       if (!pos) {
         return;
       }
-      if (session.placeBall(ballId, pos.x, pos.y)) {
+      if (adapter.placeBall(ballId, pos.x, pos.y)) {
         unlockAudio();
         guidelineRef.current?.invalidateTrailCache();
-        const nextSnap = session.getSnapshot();
-        ballRenderer?.sync(nextSnap.balls, 0);
-        commitSnapshot(nextSnap, false);
+        const nextView = adapter.getView();
+        ballRenderer?.sync(nextView.balls, 0);
+        commitView(nextView, false);
       }
     },
-    [commitSnapshot, unlockAudio],
+    [commitView, unlockAudio],
   );
 
-  // Main Three.js + session + pointer + keyboard bootstrap
+  // Main Three.js + adapter + pointer + keyboard bootstrap
   useEffect(() => {
     const container = viewportRef.current;
-    const session = initialSession.current;
-    if (!container || !session) {
+    const adapter = adapterRef.current;
+    if (!container || !adapter) {
       return;
     }
 
     const table = STANDARD_TABLE_DIMENSIONS;
     const physics = DEFAULT_PHYSICS_CONFIG;
     const geometry = buildTableGeometry(table);
-    sessionRef.current = session;
     geometryRef.current = geometry;
 
     const soundEngine = createSnookerSoundEngine(volumeRef.current);
@@ -1288,7 +1615,7 @@ export function App() {
       getRect: () => {
         if (
           isReplayActiveRef.current ||
-          snapshotRef.current?.phase !== "SIMULATING" ||
+          viewRef.current.phase !== "SIMULATING" ||
           !showShotPipRef.current ||
           !pipViewportRef.current
         ) {
@@ -1357,21 +1684,21 @@ export function App() {
     });
     cameraControllerRef.current = cameraController;
 
-    const initialSnap = session.getSnapshot();
-    snapshotRef.current = initialSnap;
-    const aimController = new AimController(computeInitialAimAngle(initialSnap));
+    const initialView = adapter.getView();
+    viewRef.current = initialView;
+    const aimController = new AimController(computeInitialAimAngle(initialView));
     aimControllerRef.current = aimController;
 
-    ballRenderer.sync(initialSnap.balls, 0);
-    const initialCue = getCueBall(initialSnap.balls);
+    ballRenderer.sync(initialView.balls, 0);
+    const initialCue = getCueBall(initialView.balls);
     cameraController.snap({
       cueBallCore: initialCue,
       aimAngleRad: aimController.getState().angleRad,
       table,
-      phase: initialSnap.phase,
+      phase: initialView.phase,
     });
     cameraController.applyToCamera(sceneManager.camera);
-    setSnapshot(initialSnap);
+    setView(initialView);
     setAimState(aimController.getState());
     syncCameraUi();
     refreshAimGuide();
@@ -1380,14 +1707,13 @@ export function App() {
     canvas.style.touchAction = "none";
 
     const requestCanvasPointerLock = (): void => {
-      if (drawerOpenRef.current || helpOpenRef.current || isReplayActiveRef.current) {
+      if (drawerOpenRef.current || fullModalOpenRef.current || isReplayActiveRef.current) {
         return;
       }
-      const snap = snapshotRef.current;
+      const curView = viewRef.current;
       const cam = cameraControllerRef.current;
       const aim = aimControllerRef.current;
       if (
-        !snap ||
         !cam ||
         !aim ||
         typeof canvas.requestPointerLock !== "function"
@@ -1396,7 +1722,7 @@ export function App() {
       }
       if (
         cam.getMode() !== "cue-line" ||
-        snap.phase !== "AIMING" ||
+        curView.phase !== "AIMING" ||
         aim.getState().lockState !== "unlocked"
       ) {
         return;
@@ -1477,8 +1803,8 @@ export function App() {
     cancelPointerSessionRef.current = cancelPointerSession;
 
     const updateGhostForPlacement = (clientX: number, clientY: number): void => {
-      const snap = snapshotRef.current;
-      if (!snap || snap.phase !== "PLACING_CUE_BALL") {
+      const curView = viewRef.current;
+      if (!curView.canPlaceCueBall) {
         return;
       }
       const rect = canvas.getBoundingClientRect();
@@ -1487,7 +1813,7 @@ export function App() {
       if (!hit) {
         return;
       }
-      const preview = session.previewCueBallPlacement(hit.coreX, hit.coreY);
+      const preview = adapter.previewCueBallPlacement(hit.coreX, hit.coreY);
       ghostRef.current = {
         ballId: 0,
         coreX: preview.x,
@@ -1503,17 +1829,17 @@ export function App() {
     };
 
     const onPointerDown = (event: PointerEvent): void => {
-      if (strikeThrustingRef.current || helpOpenRef.current) {
+      if (strikeThrustingRef.current || fullModalOpenRef.current) {
         return;
       }
       unlockAudio();
       if (event.button !== 0 && event.button !== 2) {
         return;
       }
-      const snap = snapshotRef.current;
+      const curView = viewRef.current;
       const cam = cameraControllerRef.current;
       const aim = aimControllerRef.current;
-      if (!snap || !cam || !aim) {
+      if (!cam || !aim) {
         return;
       }
 
@@ -1523,7 +1849,7 @@ export function App() {
 
       const mode = cam.getMode();
 
-      // Replay mode: allow free orbit / eye-height drags without ever touching PracticeSession or Pointer Lock
+      // Replay mode: allow free orbit / eye-height drags without ever touching SessionAdapter or Pointer Lock
       if (isReplayActiveRef.current) {
         pointerSessionRef.current = {
           pointerId: event.pointerId,
@@ -1555,7 +1881,7 @@ export function App() {
       if (
         pointerLockedRef.current &&
         event.button === 0 &&
-        snap.phase === "AIMING" &&
+        curView.phase === "AIMING" &&
         lockState === "unlocked" &&
         mode === "cue-line"
       ) {
@@ -1567,57 +1893,58 @@ export function App() {
       }
 
       // Placement click
-      if (snap.phase === "PLACING_CUE_BALL" && event.button === 0) {
+      if (curView.canPlaceCueBall && event.button === 0) {
         const rect = canvas.getBoundingClientRect();
         const ndc = clientPointToNdc(event.clientX, event.clientY, rect);
         const hit = raycastTablePlane(ndc, sceneManager.camera, table);
-        if (hit && session.placeCueBall(hit.coreX, hit.coreY)) {
+        if (hit && adapter.placeCueBall(hit.coreX, hit.coreY)) {
           ghostRef.current = null;
-          const nextSnap = session.getSnapshot();
-          ballRenderer.sync(nextSnap.balls, 0);
-          commitSnapshot(nextSnap, true);
+          const nextView = adapter.getView();
+          ballRenderer.sync(nextView.balls, 0);
+          commitView(nextView, true);
           syncCameraUi();
-          if (nextSnap.phase === "AIMING" && cam.getMode() === "cue-line") {
+          if (nextView.phase === "AIMING" && cam.getMode() === "cue-line") {
             requestCanvasPointerLock();
           }
         }
         return;
       }
 
-      // Free-table ball picking when unlocked in AIMING
+      // Free-table ball picking when unlocked in AIMING (practice free-table only)
       let pickedBallId: number | null = null;
       if (
         event.button === 0 &&
-        snap.phase === "AIMING" &&
-        snap.rules.mode === "free-table" &&
+        curView.canDragBalls &&
         lockState === "unlocked"
       ) {
         const rect = canvas.getBoundingClientRect();
         const ndc = clientPointToNdc(event.clientX, event.clientY, rect);
-        const pick = pickBallAtRay(ndc, sceneManager.camera, snap.balls, table, 1.25);
+        const pick = pickBallAtRay(ndc, sceneManager.camera, curView.balls, table, 1.25);
         if (pick) {
-          pickedBallId = pick.ballId;
-          isDraggingBallRef.current = true;
-          setIsDraggingBall(true);
-          const preview = session.previewBallPlacement(
+          const preview = adapter.previewBallPlacement(
             pick.ballId,
             pick.ball.x,
             pick.ball.y,
           );
-          ghostRef.current = {
-            ballId: pick.ballId,
-            coreX: preview.x,
-            coreY: preview.y,
-            isValid: preview.isValid,
-            visible: true,
-          };
-          refreshAimGuide();
+          if (preview) {
+            pickedBallId = pick.ballId;
+            isDraggingBallRef.current = true;
+            setIsDraggingBall(true);
+            ghostRef.current = {
+              ballId: pick.ballId,
+              coreX: preview.x,
+              coreY: preview.y,
+              isValid: preview.isValid,
+              visible: true,
+            };
+            refreshAimGuide();
+          }
         }
       }
 
       const isPowerPull =
         event.button === 0 &&
-        snap.phase === "AIMING" &&
+        curView.phase === "AIMING" &&
         lockState === "locked" &&
         (mode === "cue-line" || mode === "top-down");
 
@@ -1625,10 +1952,12 @@ export function App() {
         mode === "orbit"
           ? (event.button === 0 || event.button === 2) && pickedBallId === null
           : event.button === 2 &&
-            (snap.phase === "SIMULATING" || snap.phase === "PLACING_CUE_BALL");
+            (curView.phase === "SIMULATING" ||
+              curView.phase === "PLACING_CUE_BALL" ||
+              curView.phase === "FOUL_DECISION");
 
       const isEyeDrag =
-        event.button === 2 && mode === "cue-line" && snap.phase === "AIMING";
+        event.button === 2 && mode === "cue-line" && curView.phase === "AIMING";
 
       pointerSessionRef.current = {
         pointerId: event.pointerId,
@@ -1657,10 +1986,10 @@ export function App() {
       if (strikeThrustingRef.current) {
         return;
       }
-      const snap = snapshotRef.current;
+      const curView = viewRef.current;
       const cam = cameraControllerRef.current;
       const aim = aimControllerRef.current;
-      if (!snap || !cam || !aim) {
+      if (!cam || !aim) {
         return;
       }
 
@@ -1669,10 +1998,10 @@ export function App() {
       // Pointer Lock 1:1 infinite 360-degree cue-line aiming
       if (
         !isReplayActiveRef.current &&
-        !helpOpenRef.current &&
+        !fullModalOpenRef.current &&
         pointerLockedRef.current &&
         cam.getMode() === "cue-line" &&
-        snap.phase === "AIMING" &&
+        curView.phase === "AIMING" &&
         aim.getState().lockState === "unlocked"
       ) {
         if (pointerLockSkipEventsRef.current > 0) {
@@ -1699,10 +2028,10 @@ export function App() {
             setEyeHeightMeters(cam.getEyeHeight());
             if (!cam.isTransitioning()) {
               cam.syncImmediateIfIdle({
-                cueBallCore: getCueBall(snap.balls),
+                cueBallCore: getCueBall(curView.balls),
                 aimAngleRad: aim.getState().angleRad,
                 table,
-                phase: snap.phase,
+                phase: curView.phase,
               });
               cam.applyToCamera(sceneManager.camera);
             }
@@ -1718,10 +2047,10 @@ export function App() {
           if (aim.adjustAngleByPixels(dxMove, event.shiftKey, radPerPx)) {
             if (!cam.isTransitioning()) {
               cam.syncImmediateIfIdle({
-                cueBallCore: getCueBall(snap.balls),
+                cueBallCore: getCueBall(curView.balls),
                 aimAngleRad: aim.getState().angleRad,
                 table,
-                phase: snap.phase,
+                phase: curView.phase,
               });
               cam.applyToCamera(sceneManager.camera);
             }
@@ -1733,27 +2062,27 @@ export function App() {
 
       // Hover behavior when no button is held down
       if (!p) {
-        if (isReplayActiveRef.current || helpOpenRef.current) {
+        if (isReplayActiveRef.current || fullModalOpenRef.current) {
           return;
         }
-        if (snap.phase === "PLACING_CUE_BALL") {
+        if (curView.canPlaceCueBall) {
           updateGhostForPlacement(event.clientX, event.clientY);
           return;
         }
         const mode = cam.getMode();
         const isFreeCueLine =
-          snap.phase === "AIMING" &&
+          curView.phase === "AIMING" &&
           aim.getState().lockState === "unlocked" &&
           mode === "cue-line";
         if (isFreeCueLine) {
           return;
         }
         if (
-          snap.phase === "AIMING" &&
+          curView.phase === "AIMING" &&
           aim.getState().lockState === "unlocked" &&
           (mode === "orbit" || mode === "top-down")
         ) {
-          const cue = getCueBall(snap.balls);
+          const cue = getCueBall(curView.balls);
           if (cue && !cue.potted) {
             const rect = canvas.getBoundingClientRect();
             const ndc = clientPointToNdc(event.clientX, event.clientY, rect);
@@ -1787,7 +2116,7 @@ export function App() {
 
       // Free-table ball drag
       if (p.pickedBallId !== null) {
-        if (isReplayActiveRef.current || snap.rules.mode !== "free-table" || snap.phase !== "AIMING") {
+        if (isReplayActiveRef.current || !curView.canDragBalls) {
           cancelPointerSession();
           return;
         }
@@ -1795,19 +2124,21 @@ export function App() {
         const ndc = clientPointToNdc(event.clientX, event.clientY, rect);
         const hit = raycastTablePlane(ndc, sceneManager.camera, table);
         if (hit) {
-          const preview = session.previewBallPlacement(
+          const preview = adapter.previewBallPlacement(
             p.pickedBallId,
             hit.coreX,
             hit.coreY,
           );
-          ghostRef.current = {
-            ballId: p.pickedBallId,
-            coreX: preview.x,
-            coreY: preview.y,
-            isValid: preview.isValid,
-            visible: true,
-          };
-          refreshAimGuide();
+          if (preview) {
+            ghostRef.current = {
+              ballId: p.pickedBallId,
+              coreX: preview.x,
+              coreY: preview.y,
+              isValid: preview.isValid,
+              visible: true,
+            };
+            refreshAimGuide();
+          }
         }
         return;
       }
@@ -1833,7 +2164,7 @@ export function App() {
           const activeReplay = isReplayActiveRef.current ? replayPlayerRef.current : null;
           const focusCue = activeReplay
             ? getCueBall(activeReplay.getState().balls)
-            : getCueBall(snap.balls);
+            : getCueBall(curView.balls);
           const focusAngle = activeReplay
             ? activeReplay.getRecord().strikeInput.angleRad
             : aim.getState().angleRad;
@@ -1841,7 +2172,7 @@ export function App() {
             cueBallCore: focusCue,
             aimAngleRad: focusAngle,
             table,
-            phase: activeReplay ? "AIMING" : snap.phase,
+            phase: activeReplay ? "AIMING" : curView.phase,
           });
           cam.applyToCamera(sceneManager.camera);
         }
@@ -1882,9 +2213,9 @@ export function App() {
         return;
       }
 
-      const snap = snapshotRef.current;
+      const curView = viewRef.current;
       const aim = aimControllerRef.current;
-      if (!snap || !aim) {
+      if (!aim) {
         return;
       }
 
@@ -1897,11 +2228,11 @@ export function App() {
           setIsDraggingBall(false);
         }
         if (!cancelled && p.dragging && ghost && ghost.isValid) {
-          if (session.placeBall(p.pickedBallId, ghost.coreX, ghost.coreY)) {
+          if (adapter.placeBall(p.pickedBallId, ghost.coreX, ghost.coreY)) {
             guidelineRef.current?.invalidateTrailCache();
-            const nextSnap = session.getSnapshot();
-            ballRenderer.sync(nextSnap.balls, 0);
-            commitSnapshot(nextSnap, false);
+            const nextView = adapter.getView();
+            ballRenderer.sync(nextView.balls, 0);
+            commitView(nextView, false);
             return;
           }
         }
@@ -1929,7 +2260,7 @@ export function App() {
       }
 
       // Short click handling
-      if (snap.phase !== "AIMING") {
+      if (curView.phase !== "AIMING") {
         return;
       }
 
@@ -1972,7 +2303,7 @@ export function App() {
 
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
-      if (strikeThrustingRef.current || helpOpenRef.current) {
+      if (strikeThrustingRef.current || fullModalOpenRef.current) {
         return;
       }
       unlockAudio();
@@ -1988,6 +2319,24 @@ export function App() {
       if (event.key === "Shift") {
         shiftDownRef.current = true;
       }
+      const key = event.key.toLowerCase();
+
+      // Always allow Esc to close confirm / setup modals even when focus is inside an input
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && key === "escape") {
+        if (confirmActionRef.current !== null) {
+          event.preventDefault();
+          confirmActionRef.current = null;
+          setConfirmAction(null);
+          return;
+        }
+        if (setupOpenRef.current) {
+          event.preventDefault();
+          setupOpenRef.current = false;
+          setSetupOpen(false);
+          return;
+        }
+      }
+
       if (isEditableTarget(event.target)) {
         return;
       }
@@ -2003,7 +2352,11 @@ export function App() {
         event.preventDefault();
         return;
       }
-      const key = event.key.toLowerCase();
+
+      // While confirm or setup modal is open, block all remaining game shortcuts
+      if (confirmActionRef.current !== null || setupOpenRef.current) {
+        return;
+      }
 
       // While help modal is open, block all game shortcuts except H and Esc
       if (helpOpenRef.current) {
@@ -2014,8 +2367,11 @@ export function App() {
         return;
       }
 
+      const curView = viewRef.current;
+      const isMatchSummaryOpen = curView.isMatch && curView.isFrameEnded && !isReplayActiveRef.current;
+
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === "z") {
-        if (isReplayActiveRef.current) {
+        if (isReplayActiveRef.current || curView.isMatch) {
           return;
         }
         event.preventDefault();
@@ -2026,16 +2382,29 @@ export function App() {
         return;
       }
 
-      const snap = snapshotRef.current;
       const cam = cameraControllerRef.current;
       const aim = aimControllerRef.current;
-      if (!snap || !cam || !aim) {
+      if (!cam || !aim) {
         return;
       }
 
       if (key === "h") {
         event.preventDefault();
         handleToggleHelp();
+        return;
+      }
+      if (key === "m") {
+        event.preventDefault();
+        handleToggleMute();
+        return;
+      }
+      if (key === "r") {
+        event.preventDefault();
+        if (isReplayActiveRef.current) {
+          exitReplay();
+        } else {
+          enterReplay();
+        }
         return;
       }
       if (key === "escape") {
@@ -2049,6 +2418,9 @@ export function App() {
           setDrawerOpen(false);
           return;
         }
+        if (isMatchSummaryOpen) {
+          return;
+        }
         cancelPointerSession();
         aim.endPowerDrag();
         aim.unlock();
@@ -2056,15 +2428,12 @@ export function App() {
         refreshAimGuide();
         return;
       }
-      if (key === "r") {
-        event.preventDefault();
-        if (isReplayActiveRef.current) {
-          exitReplay();
-        } else {
-          enterReplay();
-        }
+
+      // While match summary modal is open, only R/M/H/Esc are active
+      if (isMatchSummaryOpen) {
         return;
       }
+
       if (key === "v") {
         event.preventDefault();
         handleSetShowShotPip(!showShotPipRef.current);
@@ -2103,11 +2472,6 @@ export function App() {
         setEyeHeightMeters(cam.getEyeHeight());
         return;
       }
-      if (key === "m") {
-        event.preventDefault();
-        handleToggleMute();
-        return;
-      }
 
       // Replay-only controls: isolate from all live aim/session shortcuts
       if (isReplayActiveRef.current) {
@@ -2136,12 +2500,15 @@ export function App() {
         return;
       }
       if (key === "z") {
+        if (curView.isMatch) {
+          return;
+        }
         event.preventDefault();
         handleUndo();
         return;
       }
 
-      if (snap.phase !== "AIMING") {
+      if (curView.phase !== "AIMING") {
         return;
       }
 
@@ -2268,42 +2635,62 @@ export function App() {
         return;
       }
 
-      const curSnap = snapshotRef.current;
-      if (!curSnap) {
-        return;
-      }
-
-      const wasSimulating = curSnap.phase === "SIMULATING";
+      const curView = viewRef.current;
+      const wasSimulating = curView.phase === "SIMULATING";
       // Advance 3D cue strike animation first so thrust completion triggers impact cleanly
       cueRenderer.update(dtSeconds);
 
       if (wasSimulating) {
+        const prevActorSeat = curView.activeActorSeat;
+        const prevMatchActiveSeat = curView.match?.activeSeat ?? null;
         const timeScale = fastForwardRef.current ? FAST_FORWARD_SCALE : 1;
-        const nextSnap = session.step(dtSeconds, timeScale);
-        // Single audio dispatch strictly after session.step() to prevent double triggering
-        soundEngine.playEvents(nextSnap.recentEvents);
-        snapshotRef.current = nextSnap;
-        ballRenderer.sync(nextSnap.balls, Math.min(dtSeconds, 0.05) * timeScale);
+        const nextView = adapter.step(dtSeconds, timeScale);
+        // Single audio dispatch strictly after adapter.step() to prevent double triggering
+        soundEngine.playEvents(nextView.recentEvents);
+        viewRef.current = nextView;
+        ballRenderer.sync(nextView.balls, Math.min(dtSeconds, 0.05) * timeScale);
 
-        if (nextSnap.phase !== "SIMULATING") {
+        if (nextView.phase !== "SIMULATING") {
           cameraController.notifyShotSettled();
           aimController.resetAfterShot();
-          if (nextSnap.phase === "AIMING") {
-            aimController.forceSetAngle(computeInitialAimAngle(nextSnap));
+          const actorChanged = prevActorSeat !== nextView.activeActorSeat;
+          if (nextView.phase === "AIMING") {
+            aimController.forceSetAngle(computeInitialAimAngle(nextView));
+            if (actorChanged) {
+              exitCanvasPointerLock();
+              cancelPointerSession();
+            }
           } else {
             exitCanvasPointerLock();
+            cancelPointerSession();
           }
-          setSnapshot(nextSnap);
+          setView(nextView);
           setAimState(aimController.getState());
           setRailClearanceActive(cameraController.getState().railClearanceActive);
-          setShowOutcomeToast(nextSnap.rules.lastOutcome !== null);
+
+          const isCleanTurnSwitch =
+            nextView.isMatch &&
+            nextView.match !== null &&
+            nextView.phase === "AIMING" &&
+            prevMatchActiveSeat !== null &&
+            prevMatchActiveSeat !== nextView.match.activeSeat &&
+            nextView.lastOutcome !== null &&
+            !nextView.lastOutcome.isFoul &&
+            nextView.lastOutcome.pointsScored === 0;
+
+          if (isCleanTurnSwitch && nextView.match) {
+            setShowOutcomeToast(false);
+            showTurnSwitchToast(nextView.match.players[nextView.match.activeSeat].name);
+          } else {
+            setShowOutcomeToast(nextView.lastOutcome !== null);
+          }
           refreshAimGuide();
         }
       } else {
-        const latestSnap = snapshotRef.current ?? curSnap;
-        ballRenderer.sync(latestSnap.balls, Math.min(dtSeconds, 0.05));
+        const latestView = viewRef.current;
+        ballRenderer.sync(latestView.balls, Math.min(dtSeconds, 0.05));
         if (
-          latestSnap.phase === "AIMING" &&
+          latestView.phase === "AIMING" &&
           !strikeThrustingRef.current &&
           guideline.hasPendingTrailRefresh()
         ) {
@@ -2313,13 +2700,13 @@ export function App() {
 
       guideline.updatePulse(elapsedSeconds);
 
-      const activeSnap = snapshotRef.current ?? curSnap;
-      const cueBall = getCueBall(activeSnap.balls);
+      const activeView = viewRef.current;
+      const cueBall = getCueBall(activeView.balls);
       cameraController.update(dtSeconds, {
         cueBallCore: cueBall,
         aimAngleRad: aimController.getState().angleRad,
         table,
-        phase: activeSnap.phase,
+        phase: activeView.phase,
       });
       cameraController.applyToCamera(sceneManager.camera);
 
@@ -2348,6 +2735,11 @@ export function App() {
       exitPointerLockRef.current = null;
       pointerLockedRef.current = false;
 
+      if (turnToastTimerRef.current !== null) {
+        window.clearTimeout(turnToastTimerRef.current);
+        turnToastTimerRef.current = null;
+      }
+
       soundEngine.dispose();
       soundEngineRef.current = null;
       cueRenderer.dispose();
@@ -2364,7 +2756,6 @@ export function App() {
       sceneManagerRef.current = null;
       cameraControllerRef.current = null;
       aimControllerRef.current = null;
-      sessionRef.current = null;
       geometryRef.current = null;
       cancelPointerSessionRef.current = null;
       pointerSessionRef.current = null;
@@ -2377,9 +2768,12 @@ export function App() {
       replayPlayerRef.current = null;
       isReplayActiveRef.current = false;
       helpOpenRef.current = false;
+      setupOpenRef.current = false;
+      confirmActionRef.current = null;
+      fullModalOpenRef.current = false;
     };
   }, [
-    commitSnapshot,
+    commitView,
     enterReplay,
     exitReplay,
     handleCloseHelp,
@@ -2394,59 +2788,62 @@ export function App() {
     handleUndo,
     performStrike,
     refreshAimGuide,
+    showTurnSwitchToast,
     syncAimUi,
     syncCameraUi,
     unlockAudio,
   ]);
 
-  const { rules, phase, activePreset } = snapshot;
-  const activeEscapeDrill = isEscapeDrillId(activePreset)
-    ? getEscapeDrillById(activePreset)
-    : undefined;
+  const { phase, activePreset, match, practiceRules } = view;
+  const activeEscapeDrill =
+    activePreset !== null && isEscapeDrillId(activePreset)
+      ? getEscapeDrillById(activePreset)
+      : undefined;
   const ballOnView = describeBallOn(
-    rules.ballOn,
-    rules.nominatedColor,
-    rules.isFreeBallActive,
-    rules.isRespottedBlack,
+    view.ballOn,
+    view.nominatedColor,
+    view.isFreeBallActive,
+    view.isRespottedBlack,
   );
-  const scoreDiff = rules.frameScore - rules.opponentScore;
-  const snookersRequired =
-    rules.mode === "rule-break" &&
+  const scoreDiff = practiceRules
+    ? practiceRules.frameScore - practiceRules.opponentScore
+    : 0;
+  const practiceSnookersRequired =
+    practiceRules !== null &&
+    practiceRules.mode === "rule-break" &&
     phase !== "FRAME_OVER" &&
-    Math.abs(scoreDiff) > rules.remainingPoints;
-  const pottedBalls = snapshot.balls.filter((b) => b.potted);
+    Math.abs(scoreDiff) > practiceRules.remainingPoints;
+  const pottedBalls = view.balls.filter((b) => b.potted);
   const availableColors = COLOR_ORDER_ASC.filter((color) =>
-    snapshot.balls.some((b) => b.kind === color && !b.potted),
+    view.balls.some((b) => b.kind === color && !b.potted),
   );
-  const eligibleFreeBalls = rules.isFreeBallActive
-    ? snapshot.balls.filter(
-        (b) => !b.potted && b.kind !== "cue" && !isBallLegalOn(b, rules.ballOn),
+  const eligibleFreeBalls = view.isFreeBallActive
+    ? view.balls.filter(
+        (b) => !b.potted && b.kind !== "cue" && !isBallLegalOn(b, view.ballOn),
       )
     : [];
-  const needFreeBallPick =
-    rules.mode === "rule-break" &&
-    phase === "AIMING" &&
-    rules.isFreeBallActive &&
-    rules.freeBallBallId === null;
-  const showManualColorBar =
-    rules.mode === "rule-break" &&
-    phase === "AIMING" &&
-    !rules.isFreeBallActive &&
-    rules.ballOn.kind === "any-color";
-  const guidelinePolicy = resolveGuidelinePolicy(guidelineLevel);
+  const needFreeBallPick = view.needsFreeBallPick;
+  const showManualColorBar = view.needsColorNomination;
+  const guidelineOptions = view.isMatch
+    ? MATCH_GUIDELINE_LEVEL_OPTIONS
+    : GUIDELINE_LEVEL_OPTIONS;
+  const guidelinePolicy = resolveGuidelinePolicy(guidelineLevel, {
+    competitive: view.isMatch,
+  });
   const stunGuide = resolveStunGuideForLevel({
     level: guidelineLevel,
+    competitive: view.isMatch,
     phase,
     awaitingFreeBall: needFreeBallPick,
     isDraggingBall,
     isThrusting: strikeThrusting,
     targetDistanceMeters: aimDistanceMeters,
     power: aimState.power,
-    table: snapshot.table,
-    physics: snapshot.physics,
+    table: view.table,
+    physics: view.physics,
   });
   const hintText = getDynamicHint(
-    snapshot,
+    view,
     cameraMode,
     aimState.lockState,
     fastForwarding,
@@ -2460,6 +2857,23 @@ export function App() {
     !strikeThrusting;
   const eyeCm = Math.round(eyeHeightMeters * 100);
   const powerPct = Math.round(aimState.power * 100);
+  const matchFoulPending =
+    view.isMatch && match !== null ? match.pendingFoulDecision : null;
+  const lastMatchConfigForModal =
+    adapterRef.current!.getLastMatchConfig();
+  const isSummaryModalOpen =
+    view.isMatch && match !== null && view.isFrameEnded && !isReplayActive && !setupOpen;
+  const showRespottedBlackBanner =
+    !isReplayActive &&
+    view.isMatch &&
+    match !== null &&
+    view.isRespottedBlack &&
+    !view.isFrameEnded &&
+    !view.foulDecisionRequired;
+  const currentBreakForToast =
+    view.isMatch && match !== null
+      ? match.players[match.activeSeat].currentBreak
+      : (practiceRules?.currentBreak ?? 0);
 
   return (
     <div className="snooker-app">
@@ -2482,49 +2896,79 @@ export function App() {
                 return next;
               })
             }
-            title="展开/收起训练与视角设置"
+            title={view.isMatch ? "展开/收起视角与画质设置" : "展开/收起训练与视角设置"}
           >
             {drawerOpen ? "收起菜单" : "菜单"}
           </button>
 
-          <button
-            type="button"
-            className={`mode-badge ${rules.mode === "free-table" ? "is-free" : ""}`}
-            disabled={strikeThrusting || isReplayActive}
-            onClick={() =>
-              handleSetMode(rules.mode === "rule-break" ? "free-table" : "rule-break")
-            }
-            title="点击切换规则清台 / 自由摆球"
-          >
-            {rules.mode === "rule-break" ? "规则清台" : "自由摆球"}
-          </button>
+          {!view.isMatch ? (
+            <>
+              <button
+                type="button"
+                className="hud-btn is-emerald-btn"
+                disabled={strikeThrusting || isReplayActive}
+                onClick={handleOpenMatchSetup}
+                title="开启本地双人对战（同屏轮流击球 · 完整 WPBSA 规则）"
+              >
+                本地双人
+              </button>
 
-          <div className="preset-label-chip">
-            <span className="preset-name">{RACK_PRESET_LABELS_ZH[activePreset]}</span>
-            {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
-              <span className="preset-hint">{activeEscapeDrill.hint}</span>
-            )}
-          </div>
+              <button
+                type="button"
+                className={`mode-badge ${view.practiceMode === "free-table" ? "is-free" : ""}`}
+                disabled={strikeThrusting || isReplayActive}
+                onClick={() =>
+                  handleSetMode(
+                    view.practiceMode === "rule-break" ? "free-table" : "rule-break",
+                  )
+                }
+                title="点击切换规则清台 / 自由摆球"
+              >
+                {view.practiceMode === "rule-break" ? "规则清台" : "自由摆球"}
+              </button>
+
+              {activePreset !== null && (
+                <div className="preset-label-chip">
+                  <span className="preset-name">{RACK_PRESET_LABELS_ZH[activePreset]}</span>
+                  {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
+                    <span className="preset-hint">{activeEscapeDrill.hint}</span>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <span className="mode-badge">
+              本地双人 · 第 {match?.frameNumber ?? 1} 局
+            </span>
+          )}
         </div>
 
         <div className="hud-top-center">
-          {rules.mode === "rule-break" ? (
+          {view.isMatch && match !== null ? (
+            <MatchTopScoreBar
+              phase={phase}
+              match={match}
+              activeActorSeat={view.activeActorSeat}
+              ballOnText={ballOnView.text}
+              ballOnDotClass={ballOnView.dotClass}
+            />
+          ) : practiceRules !== null && practiceRules.mode === "rule-break" ? (
             <>
               <div className="score-chip">
-                <span className="score-val">{rules.frameScore}</span>
+                <span className="score-val">{practiceRules.frameScore}</span>
                 <span className="score-sep">:</span>
-                <span className="score-opp">{rules.opponentScore}</span>
+                <span className="score-opp">{practiceRules.opponentScore}</span>
               </div>
               <span className="metric-chip">
-                单杆 <strong>{rules.currentBreak}</strong>
+                单杆 <strong>{practiceRules.currentBreak}</strong>
               </span>
               <span className="metric-chip">
-                最高 <strong>{rules.highestBreak}</strong>
+                最高 <strong>{practiceRules.highestBreak}</strong>
               </span>
               <span className="metric-chip">
-                剩分 <strong>{rules.remainingPoints}</strong>
+                剩分 <strong>{practiceRules.remainingPoints}</strong>
               </span>
-              {snookersRequired && (
+              {practiceSnookersRequired && (
                 <span className="snookers-badge">
                   {scoreDiff > 0 ? "已超分" : "需做斯诺克"}
                 </span>
@@ -2553,24 +2997,51 @@ export function App() {
           >
             {isReplayActive ? "退出回放" : "回放 (R)"}
           </button>
-          <button
-            type="button"
-            className="hud-btn"
-            disabled={!snapshot.canUndo || strikeThrusting || isReplayActive}
-            onClick={handleUndo}
-            title="悔杆（Z / Ctrl+Z）"
-          >
-            悔杆{snapshot.undoDepth > 0 ? ` (${snapshot.undoDepth})` : ""}
-          </button>
-          <button
-            type="button"
-            className="hud-btn"
-            disabled={strikeThrusting || isReplayActive}
-            onClick={handleResetRack}
-            title="重新摆开当前阵型"
-          >
-            重开
-          </button>
+
+          {view.isMatch ? (
+            <>
+              <button
+                type="button"
+                className="hud-btn is-amber"
+                disabled={!view.canConcede || strikeThrusting || isReplayActive}
+                onClick={handleRequestConcede}
+                title="当前行动方认输本局"
+              >
+                认输
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                disabled={strikeThrusting || isReplayActive}
+                onClick={handleRequestExitMatch}
+                title="返回单人练球"
+              >
+                返回练球
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="hud-btn"
+                disabled={!view.canUndo || strikeThrusting || isReplayActive}
+                onClick={handleUndo}
+                title="悔杆（Z / Ctrl+Z）"
+              >
+                悔杆{view.undoDepth > 0 ? ` (${view.undoDepth})` : ""}
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                disabled={strikeThrusting || isReplayActive}
+                onClick={handleResetRack}
+                title="重新摆开当前阵型"
+              >
+                重开
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             className={`hud-btn ${muted ? "is-muted" : ""}`}
@@ -2593,33 +3064,45 @@ export function App() {
 
       {/* Left collapsible drawer (collapsed by default) */}
       {drawerOpen && !isReplayActive && (
-        <aside className="hud-drawer" aria-label="训练与设置">
-          <section className="drawer-section">
-            <h2 className="drawer-heading">模式</h2>
-            <div className="seg-row">
-              <button
-                type="button"
-                className={`hud-btn ${rules.mode === "rule-break" ? "is-active" : ""}`}
-                disabled={strikeThrusting}
-                onClick={() => handleSetMode("rule-break")}
-              >
-                规则清台
-              </button>
-              <button
-                type="button"
-                className={`hud-btn ${rules.mode === "free-table" ? "is-active" : ""}`}
-                disabled={strikeThrusting}
-                onClick={() => handleSetMode("free-table")}
-              >
-                自由摆球
-              </button>
-            </div>
-          </section>
+        <aside className="hud-drawer" aria-label={view.isMatch ? "对局设置" : "训练与设置"}>
+          {!view.isMatch && (
+            <section className="drawer-section">
+              <h2 className="drawer-heading">模式</h2>
+              <div className="seg-row">
+                <button
+                  type="button"
+                  className={`hud-btn ${view.practiceMode === "rule-break" ? "is-active" : ""}`}
+                  disabled={strikeThrusting}
+                  onClick={() => handleSetMode("rule-break")}
+                >
+                  规则清台
+                </button>
+                <button
+                  type="button"
+                  className={`hud-btn ${view.practiceMode === "free-table" ? "is-active" : ""}`}
+                  disabled={strikeThrusting}
+                  onClick={() => handleSetMode("free-table")}
+                >
+                  自由摆球
+                </button>
+                <button
+                  type="button"
+                  className="hud-btn is-emerald-btn"
+                  disabled={strikeThrusting}
+                  onClick={handleOpenMatchSetup}
+                >
+                  本地双人对战
+                </button>
+              </div>
+            </section>
+          )}
 
           <section className="drawer-section">
-            <h2 className="drawer-heading">辅助线档位（G 循环切换）</h2>
-            <div className="drawer-grid">
-              {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
+            <h2 className="drawer-heading">
+              辅助线档位（G 循环切换）
+            </h2>
+            <div className={view.isMatch ? "drawer-grid-3" : "drawer-grid"}>
+              {guidelineOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
@@ -2630,6 +3113,11 @@ export function App() {
                 </button>
               ))}
             </div>
+            {view.isMatch && (
+              <p className="drawer-note">
+                双人竞技已关闭新手预测曲线、定杆提示、自由摆球与悔杆。
+              </p>
+            )}
           </section>
 
           <section className="drawer-section">
@@ -2652,46 +3140,50 @@ export function App() {
             </div>
           </section>
 
-          <section className="drawer-section">
-            <h2 className="drawer-heading">练习阵型</h2>
-            <div className="drawer-grid">
-              {PRACTICE_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className={`hud-btn ${activePreset === preset ? "is-active" : ""}`}
-                  disabled={strikeThrusting}
-                  onClick={() => handleLoadPreset(preset)}
-                >
-                  {RACK_PRESET_LABELS_ZH[preset]}
-                </button>
-              ))}
-            </div>
-          </section>
+          {!view.isMatch && (
+            <>
+              <section className="drawer-section">
+                <h2 className="drawer-heading">练习阵型</h2>
+                <div className="drawer-grid">
+                  {PRACTICE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`hud-btn ${activePreset === preset ? "is-active" : ""}`}
+                      disabled={strikeThrusting}
+                      onClick={() => handleLoadPreset(preset)}
+                    >
+                      {RACK_PRESET_LABELS_ZH[preset]}
+                    </button>
+                  ))}
+                </div>
+              </section>
 
-          <section className="drawer-section">
-            <h2 className="drawer-heading">经典解球训练（12 种）</h2>
-            <select
-              className="drawer-select"
-              disabled={strikeThrusting}
-              value={isEscapeDrillId(activePreset) ? activePreset : ""}
-              onChange={(event) => {
-                if (event.target.value) {
-                  handleLoadPreset(event.target.value as RackPresetId);
-                }
-              }}
-            >
-              <option value="">选择解球题型...</option>
-              {ESCAPE_DRILLS.map((drill) => (
-                <option key={drill.id} value={drill.id}>
-                  {drill.label}
-                </option>
-              ))}
-            </select>
-            {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
-              <p className="drawer-note">参考路线：{activeEscapeDrill.hint}</p>
-            )}
-          </section>
+              <section className="drawer-section">
+                <h2 className="drawer-heading">经典解球训练（12 种）</h2>
+                <select
+                  className="drawer-select"
+                  disabled={strikeThrusting}
+                  value={activePreset !== null && isEscapeDrillId(activePreset) ? activePreset : ""}
+                  onChange={(event) => {
+                    if (event.target.value) {
+                      handleLoadPreset(event.target.value as RackPresetId);
+                    }
+                  }}
+                >
+                  <option value="">选择解球题型...</option>
+                  {ESCAPE_DRILLS.map((drill) => (
+                    <option key={drill.id} value={drill.id}>
+                      {drill.label}
+                    </option>
+                  ))}
+                </select>
+                {activeEscapeDrill && guidelinePolicy.showEscapeHints && (
+                  <p className="drawer-note">参考路线：{activeEscapeDrill.hint}</p>
+                )}
+              </section>
+            </>
+          )}
 
           <section className="drawer-section">
             <h2 className="drawer-heading">出杆俯视小窗（V 切换）</h2>
@@ -2809,7 +3301,10 @@ export function App() {
 
       {/* Top-right live overhead PiP during shot simulation */}
       {phase === "SIMULATING" && showShotPip && !isReplayActive && (
-        <aside className="shot-pip-card" aria-label="实时俯视小窗">
+        <aside
+          className={`shot-pip-card ${view.isMatch ? "is-match-pip" : ""}`}
+          aria-label="实时俯视小窗"
+        >
           <div className="shot-pip-head">
             <span className="shot-pip-dot" />
             <span className="shot-pip-title">实时俯视</span>
@@ -2819,6 +3314,19 @@ export function App() {
       )}
 
       {/* Contextual floating overlays */}
+      {showRespottedBlackBanner && match !== null && (
+        <div className="respotted-black-banner" role="status">
+          <span className="ball-dot black" />
+          <span>
+            平分争黑决胜
+            {match.respottedBlackTossWinner !== null
+              ? ` · 掷币先手：${match.players[match.respottedBlackTossWinner].name}`
+              : ""}
+            {phase === "PLACING_CUE_BALL" ? "（请在 D 区放置母球开球）" : ""}
+          </span>
+        </div>
+      )}
+
       {!isReplayActive && showManualColorBar && (
         <div className="overlay-bar">
           <span className="overlay-label">指球（彩球）：</span>
@@ -2826,7 +3334,7 @@ export function App() {
             <button
               key={color}
               type="button"
-              className={`chip-btn ${rules.nominatedColor === color ? "is-active" : ""}`}
+              className={`chip-btn ${view.nominatedColor === color ? "is-active" : ""}`}
               disabled={strikeThrusting}
               onClick={() => handleNominateColor(color)}
             >
@@ -2837,7 +3345,7 @@ export function App() {
         </div>
       )}
 
-      {!isReplayActive && rules.mode === "rule-break" && phase === "AIMING" && rules.isFreeBallActive && (
+      {!isReplayActive && view.isCompetitive && phase === "AIMING" && view.isFreeBallActive && (
         <div className={`overlay-bar ${needFreeBallPick ? "is-emerald" : ""}`}>
           <span className="overlay-label">
             {needFreeBallPick ? "自由球 · 请指定目标球：" : "自由球已指定："}
@@ -2846,7 +3354,7 @@ export function App() {
             <button
               key={ball.id}
               type="button"
-              className={`chip-btn ${rules.freeBallBallId === ball.id ? "is-active" : ""}`}
+              className={`chip-btn ${view.freeBallBallId === ball.id ? "is-active" : ""}`}
               disabled={strikeThrusting}
               onClick={() => handleNominateFreeBall(ball.id)}
             >
@@ -2859,56 +3367,128 @@ export function App() {
         </div>
       )}
 
-      {!isReplayActive && phase === "FOUL_DECISION" && rules.pendingFoulDecision && (
-        <div className="foul-card" role="dialog" aria-label="犯规决策">
-          <div className="foul-card-head">
-            <span className="foul-title">犯规判罚</span>
-            {rules.lastOutcome && (
-              <span className="foul-pts">+{rules.lastOutcome.foulPoints} 分</span>
+      {/* Local Match 4-option foul decision card */}
+      {!isReplayActive &&
+        view.isMatch &&
+        match !== null &&
+        phase === "FOUL_DECISION" &&
+        matchFoulPending !== null && (
+          <div className="foul-card" role="dialog" aria-label="双人犯规决策">
+            <div className="foul-card-head">
+              <span className="foul-title">
+                {match.players[matchFoulPending.offenderSeat].name} 犯规 · 由{" "}
+                {match.players[matchFoulPending.decisionSeat].name} 决策
+              </span>
+              {view.lastOutcome && (
+                <span className="foul-pts">+{view.lastOutcome.foulPoints} 分</span>
+              )}
+            </div>
+            {view.lastOutcome && view.lastOutcome.foulReasons.length > 0 && (
+              <ul className="foul-reasons">
+                {view.lastOutcome.foulReasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
             )}
-          </div>
-          {rules.lastOutcome && rules.lastOutcome.foulReasons.length > 0 && (
-            <ul className="foul-reasons">
-              {rules.lastOutcome.foulReasons.map((reason, idx) => (
-                <li key={idx}>{reason}</li>
-              ))}
-            </ul>
-          )}
-          <div className="foul-actions">
-            <button
-              type="button"
-              className="hud-btn hud-btn-primary"
-              onClick={() => handleResolveFoul("continue")}
-            >
-              继续击球
-            </button>
-            {rules.pendingFoulDecision.canCallMiss && (
+            <div className="foul-actions">
+              <button
+                type="button"
+                className="hud-btn hud-btn-primary"
+                onClick={() => handleResolveMatchFoul("take-turn")}
+              >
+                {matchFoulPending.nextPhaseOnContinue === "PLACING_CUE_BALL"
+                  ? "自己接手打（D区摆球）"
+                  : "自己接手打"}
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                onClick={() => handleResolveMatchFoul("play-again")}
+              >
+                让对方重打
+              </button>
               <button
                 type="button"
                 className="hud-btn is-amber"
-                onClick={() => handleResolveFoul("miss")}
+                disabled={!matchFoulPending.canCallMiss}
+                onClick={() => handleResolveMatchFoul("miss")}
               >
-                判 Miss 重打
+                复位重打 Miss
               </button>
-            )}
-            {rules.pendingFoulDecision.canTakeFreeBall && (
-              <button
-                type="button"
-                className="hud-btn is-emerald-btn"
-                onClick={() => handleResolveFoul("free-ball")}
-              >
-                指定自由球
-              </button>
+              {matchFoulPending.canTakeFreeBall && (
+                <button
+                  type="button"
+                  className="hud-btn is-emerald-btn"
+                  onClick={() => handleResolveMatchFoul("free-ball")}
+                >
+                  启用自由球
+                </button>
+              )}
+            </div>
+            {!matchFoulPending.canCallMiss && (
+              <p className="foul-miss-note">
+                {match.snookers.isRequired
+                  ? "当前已超分 / 需做斯诺克，依据 WPBSA 规则禁止判 Miss。"
+                  : "当前局面不满足判 Miss 条件。"}
+              </p>
             )}
           </div>
-        </div>
-      )}
+        )}
 
-      {!isReplayActive && phase === "FRAME_OVER" && (
+      {/* Single-player practice foul decision card */}
+      {!isReplayActive &&
+        !view.isMatch &&
+        phase === "FOUL_DECISION" &&
+        view.practiceFoulDecision !== null && (
+          <div className="foul-card" role="dialog" aria-label="犯规决策">
+            <div className="foul-card-head">
+              <span className="foul-title">犯规判罚</span>
+              {view.lastOutcome && (
+                <span className="foul-pts">+{view.lastOutcome.foulPoints} 分</span>
+              )}
+            </div>
+            {view.lastOutcome && view.lastOutcome.foulReasons.length > 0 && (
+              <ul className="foul-reasons">
+                {view.lastOutcome.foulReasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            )}
+            <div className="foul-actions">
+              <button
+                type="button"
+                className="hud-btn hud-btn-primary"
+                onClick={() => handleResolveFoul("continue")}
+              >
+                继续击球
+              </button>
+              {view.practiceFoulDecision.canCallMiss && (
+                <button
+                  type="button"
+                  className="hud-btn is-amber"
+                  onClick={() => handleResolveFoul("miss")}
+                >
+                  判 Miss 重打
+                </button>
+              )}
+              {view.practiceFoulDecision.canTakeFreeBall && (
+                <button
+                  type="button"
+                  className="hud-btn is-emerald-btn"
+                  onClick={() => handleResolveFoul("free-ball")}
+                >
+                  指定自由球
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+      {!isReplayActive && !view.isMatch && phase === "FRAME_OVER" && practiceRules !== null && (
         <div className="frame-over-bar">
           <span>
-            本局结束 · 比分 {rules.frameScore} : {rules.opponentScore} · 最高单杆{" "}
-            {rules.highestBreak}
+            本局结束 · 比分 {practiceRules.frameScore} : {practiceRules.opponentScore} · 最高单杆{" "}
+            {practiceRules.highestBreak}
           </span>
           <button
             type="button"
@@ -2920,22 +3500,41 @@ export function App() {
         </div>
       )}
 
+      {!isReplayActive && turnToastText !== null && phase === "AIMING" && (
+        <div
+          className={`outcome-toast is-turn ${showRespottedBlackBanner ? "is-below-banner" : ""}`}
+          role="status"
+        >
+          {turnToastText}
+        </div>
+      )}
+
       {!isReplayActive &&
+        turnToastText === null &&
         showOutcomeToast &&
         phase === "AIMING" &&
-        rules.lastOutcome &&
-        (rules.lastOutcome.isFoul || rules.lastOutcome.pointsScored > 0) && (
+        view.lastOutcome !== null &&
+        (view.lastOutcome.isFoul || view.lastOutcome.pointsScored > 0) && (
           <div
-            className={`outcome-toast ${rules.lastOutcome.isFoul ? "is-foul" : "is-score"}`}
+            className={`outcome-toast ${view.lastOutcome.isFoul ? "is-foul" : "is-score"} ${showRespottedBlackBanner ? "is-below-banner" : ""}`}
           >
-            {rules.lastOutcome.isFoul
-              ? `犯规 +${rules.lastOutcome.foulPoints}：${rules.lastOutcome.foulReasons[0] ?? "犯规"}`
-              : `得分 +${rules.lastOutcome.pointsScored} · 单杆 ${rules.currentBreak}`}
+            {view.lastOutcome.isFoul
+              ? `犯规 +${view.lastOutcome.foulPoints}：${view.lastOutcome.foulReasons[0] ?? "犯规"}`
+              : `得分 +${view.lastOutcome.pointsScored} · 单杆 ${currentBreakForToast}`}
           </div>
         )}
 
-      {/* Free-table pocket tray (bottom-left) */}
-      {!isReplayActive && rules.mode === "free-table" && pottedBalls.length > 0 && (
+      {/* Local match large top-left & top-right corner scoreboards */}
+      {!isReplayActive && view.isMatch && match !== null && (
+        <MatchCornerScoreboards
+          phase={phase}
+          match={match}
+          activeActorSeat={view.activeActorSeat}
+        />
+      )}
+
+      {/* Free-table pocket tray (bottom-left, practice free-table only) */}
+      {!isReplayActive && !view.isMatch && view.practiceMode === "free-table" && pottedBalls.length > 0 && (
         <div className="pocket-tray" aria-label="落袋球托盘">
           <span className="tray-label">落袋球（点击放回）：</span>
           <div className="tray-list">
@@ -3063,7 +3662,7 @@ export function App() {
             )}
             <span className="hud-bar-divider" aria-hidden="true" />
             <div className="guideline-seg" role="group" aria-label="瞄准辅助线档位">
-              {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
+              {guidelineOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
@@ -3147,7 +3746,7 @@ export function App() {
 
           <CueTipControl
             offset={aimState.tipOffset}
-            maxTipOffsetRatio={snapshot.physics.maxTipOffsetRatio}
+            maxTipOffsetRatio={view.physics.maxTipOffsetRatio}
             minTipY={cueClearanceUi.minTipY}
             elevationDeg={cueClearanceUi.elevationDeg}
             blockedBy={cueClearanceUi.blockedBy}
@@ -3160,74 +3759,50 @@ export function App() {
         </div>
       )}
 
-      {/* Keyboard shortcuts & help modal */}
-      {helpOpen && (
-        <div
-          className="help-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="快捷键与操作指南"
-          onClick={handleCloseHelp}
-        >
-          <div
-            className="help-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="help-modal-head">
-              <h2 className="help-modal-title">快捷键与操作指南</h2>
-              <button
-                type="button"
-                className="hud-btn"
-                onClick={handleCloseHelp}
-                title="关闭 (H / Esc)"
-              >
-                关闭 (Esc)
-              </button>
-            </div>
-            <div className="help-modal-grid">
-              <section className="help-group">
-                <h3 className="help-group-title">瞄准与出杆</h3>
-                <dl className="help-list">
-                  <div className="help-item"><dt><kbd>A</kbd> / <kbd>D</kbd> / <kbd>←</kbd> <kbd>→</kbd></dt><dd>微调出杆方向（按住 <kbd>Shift</kbd> 精调）</dd></div>
-                  <div className="help-item"><dt><kbd>W</kbd> / <kbd>S</kbd> / <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>调节击球力度（按住 <kbd>Shift</kbd> 精调）</dd></div>
-                  <div className="help-item"><dt><kbd>C</kbd></dt><dd>一键归中母球击球点</dd></div>
-                  <div className="help-item"><dt>左键</dt><dd>锁定方向 / 锁定态下点击出杆（左拖拉杆调力不出杆）</dd></div>
-                  <div className="help-item"><dt><kbd>Space</kbd></dt><dd>方向锁定态下出杆击球</dd></div>
-                  <div className="help-item"><dt>右键 / <kbd>Esc</kbd></dt><dd>解锁方向或取消拖拽</dd></div>
-                </dl>
-              </section>
-              <section className="help-group">
-                <h3 className="help-group-title">镜头与视图</h3>
-                <dl className="help-list">
-                  <div className="help-item"><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>贴杆 / 环绕 / 顶视机位切换</dd></div>
-                  <div className="help-item"><dt><kbd>Q</kbd> / <kbd>E</kbd></dt><dd>贴杆视角下降低 / 抬高眼位</dd></div>
-                  <div className="help-item"><dt>滚轮</dt><dd>贴杆调眼高，环绕 / 顶视缩放镜头</dd></div>
-                  <div className="help-item"><dt><kbd>V</kbd></dt><dd>切换出杆实时俯视小窗（PiP）</dd></div>
-                  <div className="help-item"><dt><kbd>G</kbd></dt><dd>循环切换辅助线档位（新手 / 练习 / 标准 / 硬核）</dd></div>
-                  <div className="help-item"><dt><kbd>T</kbd></dt><dd>显示 / 隐藏上一杆轨迹残影</dd></div>
-                </dl>
-              </section>
-              <section className="help-group">
-                <h3 className="help-group-title">训练与回放</h3>
-                <dl className="help-list">
-                  <div className="help-item"><dt><kbd>R</kbd></dt><dd>进入 / 退出确定性慢放回放</dd></div>
-                  <div className="help-item"><dt><kbd>Space</kbd>（回放中）</dt><dd>播放 / 暂停慢放回放</dd></div>
-                  <div className="help-item"><dt>按住 <kbd>F</kbd></dt><dd>球体运行时 3x 快进模拟</dd></div>
-                  <div className="help-item"><dt><kbd>Z</kbd> / <kbd>Ctrl+Z</kbd></dt><dd>悔杆恢复上一杆前局面</dd></div>
-                </dl>
-              </section>
-              <section className="help-group">
-                <h3 className="help-group-title">系统控制</h3>
-                <dl className="help-list">
-                  <div className="help-item"><dt><kbd>M</kbd></dt><dd>全局静音 / 取消静音</dd></div>
-                  <div className="help-item"><dt><kbd>H</kbd></dt><dd>打开 / 关闭快捷键与操作指南</dd></div>
-                  <div className="help-item"><dt><kbd>Esc</kbd></dt><dd>按优先级关闭弹窗 → 退出回放 → 收起菜单 → 解锁</dd></div>
-                </dl>
-              </section>
-            </div>
-          </div>
-        </div>
+      {/* Match summary modal (FRAME_OVER / MATCH_OVER) */}
+      {isSummaryModalOpen && match !== null && (
+        <MatchSummaryModal
+          phase={phase === "MATCH_OVER" ? "MATCH_OVER" : "FRAME_OVER"}
+          match={match}
+          onStartNextFrame={handleStartNextFrame}
+          onRematch={handleRematch}
+          onOpenNewSetup={handleOpenMatchSetup}
+          onExitToPractice={handleExitToPractice}
+        />
       )}
+
+      {/* Local match setup modal */}
+      {setupOpen && (
+        <MatchSetupModal
+          initialConfig={lastMatchConfigForModal}
+          onCancel={handleCloseMatchSetup}
+          onStart={handleStartLocalMatch}
+        />
+      )}
+
+      {/* Confirmation modal for concede / exiting active match */}
+      <ConfirmModal
+        open={confirmAction !== null}
+        title={confirmAction === "concede" ? "确认认输本局？" : "返回单人练球？"}
+        message={
+          confirmAction === "concede"
+            ? view.isMatch && match !== null
+              ? `当前行动方「${match.players[view.activeActorSeat ?? match.activeSeat].name}」将直接认输本局，对手自动赢得本局。`
+              : "确认认输本局吗？"
+            : "当前双人对局尚未结束，返回单人练球将放弃本次对局进度（单人练球原有局面会无损恢复）。"
+        }
+        confirmLabel={confirmAction === "concede" ? "确认认输" : "确认返回"}
+        danger={confirmAction === "concede"}
+        onConfirm={handleConfirmAction}
+        onCancel={handleCancelConfirm}
+      />
+
+      {/* Keyboard shortcuts & help modal */}
+      <ShortcutsHelpModal
+        open={helpOpen}
+        isMatchMode={view.isMatch}
+        onClose={handleCloseHelp}
+      />
     </div>
   );
 }

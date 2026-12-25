@@ -1,13 +1,26 @@
 import { clampCueTipOffset } from "../core/physics";
 import { isBallLegalOn } from "../core/rules";
 import type {
+  BallOn,
   BallSnapshot,
   ColorBallKind,
   CueTipOffset,
   LastShotInput,
+  MatchSnapshot,
   SessionSnapshot,
   StrikeInput,
 } from "../core/types";
+
+export interface InitialAimContext {
+  readonly balls: readonly BallSnapshot[];
+  readonly ballOn: BallOn;
+  readonly isFreeTable?: boolean;
+  readonly isFreeBallActive?: boolean;
+  readonly freeBallBallId?: number | null;
+  readonly nominatedColor?: ColorBallKind | null;
+}
+
+export type InitialAimSource = SessionSnapshot | MatchSnapshot | InitialAimContext;
 
 export type AimLockState = "unlocked" | "locked";
 
@@ -49,30 +62,92 @@ function clampPower(power: number): number {
   return Math.min(MAX_POWER, Math.max(MIN_POWER, power));
 }
 
+function normalizeInitialAimSource(source: InitialAimSource): InitialAimContext {
+  if ("ballOn" in source && source.ballOn !== undefined) {
+    return source;
+  }
+  if ("rules" in source && source.rules !== null && source.rules !== undefined) {
+    return {
+      balls: source.balls,
+      ballOn: source.rules.ballOn,
+      isFreeTable: source.rules.mode === "free-table",
+      isFreeBallActive: source.rules.isFreeBallActive,
+      freeBallBallId: source.rules.freeBallBallId,
+      nominatedColor: source.rules.nominatedColor,
+    };
+  }
+  if ("match" in source && source.match !== null && source.match !== undefined) {
+    return {
+      balls: source.balls,
+      ballOn: source.match.ballOn,
+      isFreeTable: false,
+      isFreeBallActive: source.match.isFreeBallActive,
+      freeBallBallId: source.match.freeBallBallId,
+      nominatedColor: source.match.nominatedColor,
+    };
+  }
+  return {
+    balls: source.balls,
+    ballOn: { kind: "red" },
+  };
+}
+
+function aimAngleToBall(
+  cue: BallSnapshot,
+  target: BallSnapshot,
+): number {
+  return normalizeAngleRad(Math.atan2(target.y - cue.y, target.x - cue.x));
+}
+
 /**
  * Picks an intuitive initial aim direction from the cue ball toward the nearest legal object ball.
+ * Compatible with SessionSnapshot, MatchSnapshot, and UnifiedSessionView (InitialAimContext).
  */
-export function computeInitialAimAngle(snapshot: SessionSnapshot): number {
-  const cue = snapshot.balls.find((b) => b.kind === "cue" && !b.potted);
+export function computeInitialAimAngle(source: InitialAimSource): number {
+  const ctx = normalizeInitialAimSource(source);
+  const cue = ctx.balls.find((b) => b.kind === "cue" && !b.potted);
   if (!cue) {
     return 0;
   }
 
-  const isFreeTable = snapshot.rules.mode === "free-table";
-  const candidates: BallSnapshot[] = snapshot.balls.filter((b) => {
-    if (b.potted || b.kind === "cue") {
-      return false;
+  let candidates: BallSnapshot[];
+
+  if (ctx.isFreeBallActive) {
+    if (ctx.freeBallBallId !== null && ctx.freeBallBallId !== undefined) {
+      const chosenFreeBall = ctx.balls.find(
+        (b) => b.id === ctx.freeBallBallId && !b.potted && b.kind !== "cue",
+      );
+      if (chosenFreeBall) {
+        return aimAngleToBall(cue, chosenFreeBall);
+      }
     }
-    if (isFreeTable || snapshot.rules.isFreeBallActive) {
-      return true;
+    candidates = ctx.balls.filter(
+      (b) => !b.potted && b.kind !== "cue" && !isBallLegalOn(b, ctx.ballOn),
+    );
+  } else if (ctx.isFreeTable) {
+    candidates = ctx.balls.filter((b) => !b.potted && b.kind !== "cue");
+  } else if (ctx.ballOn.kind === "any-color") {
+    if (ctx.nominatedColor !== null && ctx.nominatedColor !== undefined) {
+      const nominated = ctx.balls.find(
+        (b) => !b.potted && b.kind === ctx.nominatedColor,
+      );
+      if (nominated) {
+        return aimAngleToBall(cue, nominated);
+      }
     }
-    return isBallLegalOn(b, snapshot.rules.ballOn);
-  });
+    candidates = ctx.balls.filter(
+      (b) => !b.potted && b.kind !== "cue" && isBallLegalOn(b, ctx.ballOn),
+    );
+  } else {
+    candidates = ctx.balls.filter(
+      (b) => !b.potted && b.kind !== "cue" && isBallLegalOn(b, ctx.ballOn),
+    );
+  }
 
   const pool =
     candidates.length > 0
       ? candidates
-      : snapshot.balls.filter((b) => !b.potted && b.kind !== "cue");
+      : ctx.balls.filter((b) => !b.potted && b.kind !== "cue");
 
   if (pool.length === 0) {
     return 0;
@@ -90,7 +165,7 @@ export function computeInitialAimAngle(snapshot: SessionSnapshot): number {
     }
   }
 
-  return normalizeAngleRad(Math.atan2(bestBall.y - cue.y, bestBall.x - cue.x));
+  return aimAngleToBall(cue, bestBall);
 }
 
 /**
