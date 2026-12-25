@@ -337,6 +337,7 @@ export function CueTipControl({
           className="cue-tip-center-btn"
           disabled={disabled || isCentered}
           onClick={() => onChange(clampTipWithMinY({ x: 0, y: 0 }, minTipY))}
+          title="归中击球点 (C)"
         >
           回中
         </button>

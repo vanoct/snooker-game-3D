@@ -1016,9 +1016,248 @@ body,
   cursor: default;
 }
 
-@media (max-width: 1024px) {
+/* ===== Replay Playback Dock ===== */
+.help-icon-btn {
+  min-width: 28px;
+  padding: 5px 8px;
+  font-weight: 700;
+}
+
+.replay-dock {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(860px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  background: rgba(9, 16, 14, 0.88);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  z-index: 24;
+}
+
+.replay-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.replay-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.22);
+  border: 1px solid rgba(52, 211, 153, 0.65);
+  color: #a7f3d0;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.replay-timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.replay-timeline {
+  flex: 1;
+  min-width: 120px;
+  accent-color: #34d399;
+  cursor: pointer;
+}
+
+.replay-timecode {
+  flex-shrink: 0;
+  min-width: 92px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: #d1fae5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ===== Keyboard Shortcuts Help Modal ===== */
+.help-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 10, 8, 0.72);
+  backdrop-filter: blur(6px);
+  z-index: 40;
+}
+
+.help-modal {
+  width: min(760px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(154, 198, 168, 0.34);
+  background: rgba(10, 18, 15, 0.96);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.help-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(154, 198, 168, 0.2);
+}
+
+.help-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #ecfdf5;
+}
+
+.help-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.help-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(154, 198, 168, 0.16);
+}
+
+.help-group-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #6ee7b7;
+}
+
+.help-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.help-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.help-item dt {
+  flex-shrink: 0;
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+.help-item dd {
+  margin: 0;
+  color: #b7c9be;
+  text-align: right;
+}
+
+.help-modal kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(154, 198, 168, 0.36);
+  background: rgba(255, 255, 255, 0.09);
+  color: #ecfdf5;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+/* ===== Responsive Layout ===== */
+@media (max-width: 1400px) {
+  .hud-top {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .hud-top-left,
+  .hud-top-center,
+  .hud-top-right {
+    gap: 5px;
+    padding: 4px 7px;
+  }
+
+  .hud-top .hud-btn {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+
+  .hud-top .help-icon-btn {
+    min-width: 24px;
+    padding: 4px 6px;
+  }
+
   .preset-hint {
     display: none;
+  }
+
+  .metric-chip,
+  .ball-on-pill,
+  .mode-badge,
+  .preset-name {
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .hud-top {
+    flex-wrap: wrap;
+  }
+
+  .preset-hint {
+    display: none;
+  }
+
+  .hud-drawer {
+    top: 98px;
+    max-height: calc(100vh - 160px);
+  }
+
+  .overlay-bar,
+  .outcome-toast {
+    top: 98px;
+  }
+
+  .foul-card,
+  .frame-over-bar,
+  .shot-pip-card {
+    top: 104px;
+  }
+
+  .pocket-tray {
+    bottom: 94px;
   }
 
   .hud-bottom-center {
@@ -1026,5 +1265,23 @@ body,
     transform: none;
     max-width: calc(100vw - 360px);
     align-items: flex-start;
+  }
+
+  .replay-dock {
+    width: calc(100vw - 24px);
+    padding: 9px 10px;
+  }
+
+  .help-modal-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .help-item {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .help-item dd {
+    text-align: left;
   }
 }

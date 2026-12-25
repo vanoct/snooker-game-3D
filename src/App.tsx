@@ -14,6 +14,15 @@ import {
   findLegalTablePlacement,
   isBallLegalOn,
 } from "./core/rules";
+import {
+  createShotReplayRecord,
+  DEFAULT_REPLAY_SPEED,
+  REPLAY_SPEEDS,
+  ShotReplayPlayer,
+  type ReplaySpeed,
+  type ShotReplayRecord,
+  type ShotReplayState,
+} from "./core/shotReplay";
 import type {
   BallOn,
   BallSnapshot,
@@ -34,6 +43,7 @@ import {
 import { BallRenderer, type CueBallStyle } from "./renderer3d/ballRenderer";
 import {
   CameraController,
+  type CameraControllerState,
   type CameraMode,
   type OrbitFocusMode,
   type PostShotCameraPolicy,
@@ -84,6 +94,32 @@ import {
 const DRAG_THRESHOLD_PX = 6;
 const DEFAULT_SEED = 42;
 const FAST_FORWARD_SCALE = 3;
+const REPLAY_UI_SYNC_INTERVAL_SEC = 1 / 30;
+
+interface ReplayUiState {
+  readonly isPlaying: boolean;
+  readonly isFinished: boolean;
+  readonly speed: ReplaySpeed;
+  readonly currentTime: number;
+  readonly totalDuration: number;
+  readonly progress: number;
+}
+
+function toReplayUiState(state: ShotReplayState): ReplayUiState {
+  return {
+    isPlaying: state.isPlaying,
+    isFinished: state.isFinished,
+    speed: state.speed,
+    currentTime: state.currentTime,
+    totalDuration: state.totalDuration,
+    progress: state.progress,
+  };
+}
+
+function formatReplayTime(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  return `${safe.toFixed(2)}s`;
+}
 
 interface CueClearanceUiState {
   readonly minTipY: number;
@@ -282,6 +318,21 @@ export function App() {
   const strikeThrustingRef = useRef<boolean>(false);
   const isDraggingBallRef = useRef<boolean>(false);
   const aimDistanceRef = useRef<number | null>(null);
+  const lastReplayRecordRef = useRef<ShotReplayRecord | null>(null);
+  const replayPlayerRef = useRef<ShotReplayPlayer | null>(null);
+  const isReplayActiveRef = useRef<boolean>(false);
+  const preReplayCameraStateRef = useRef<CameraControllerState | null>(null);
+  const replayUiSyncAccumRef = useRef<number>(0);
+  const lastReplayUiMetaRef = useRef<{
+    isPlaying: boolean;
+    isFinished: boolean;
+    speed: ReplaySpeed;
+  }>({
+    isPlaying: false,
+    isFinished: true,
+    speed: DEFAULT_REPLAY_SPEED,
+  });
+  const helpOpenRef = useRef<boolean>(false);
 
   const initialSession = useRef<PracticeSession | null>(null);
   if (!initialSession.current) {
@@ -329,6 +380,12 @@ export function App() {
   qualityTierRef.current = qualityTier;
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   drawerOpenRef.current = drawerOpen;
+  const [helpOpen, setHelpOpen] = useState<boolean>(false);
+  helpOpenRef.current = helpOpen;
+  const [hasReplayRecord, setHasReplayRecord] = useState<boolean>(false);
+  const [isReplayActive, setIsReplayActive] = useState<boolean>(false);
+  isReplayActiveRef.current = isReplayActive;
+  const [replayUi, setReplayUi] = useState<ReplayUiState | null>(null);
   const [muted, setMuted] = useState<boolean>(false);
   const [volume, setVolume] = useState<number>(0.75);
   const [fastForwarding, setFastForwarding] = useState<boolean>(false);
@@ -594,6 +651,14 @@ export function App() {
       if (!liveSession) {
         return;
       }
+      const preStrikeSnap = liveSession.getSnapshot();
+      lastReplayRecordRef.current = createShotReplayRecord(
+        preStrikeSnap.balls,
+        strikeInput,
+        preStrikeSnap.table,
+        preStrikeSnap.physics,
+      );
+      setHasReplayRecord(true);
       liveSession.strike(strikeInput);
       // Drain the queued cue_strike event on the exact impact frame so audio & visual sync with zero double-trigger
       const impactSnap = liveSession.step(0, 1);
@@ -613,6 +678,212 @@ export function App() {
     }
   }, [refreshAimGuide, syncAimUi, syncCameraUi, syncCueClearanceUi, unlockAudio]);
 
+  const clearReplayRecord = useCallback((): void => {
+    lastReplayRecordRef.current = null;
+    setHasReplayRecord(false);
+  }, []);
+
+  const enterReplay = useCallback((): void => {
+    const record = lastReplayRecordRef.current;
+    const snap = snapshotRef.current;
+    const ballRenderer = ballRendererRef.current;
+    const cam = cameraControllerRef.current;
+    const guideline = guidelineRef.current;
+    const cueRenderer = cueRendererRef.current;
+    if (
+      !record ||
+      isReplayActiveRef.current ||
+      !snap ||
+      snap.phase === "SIMULATING" ||
+      strikeThrustingRef.current ||
+      !ballRenderer ||
+      !cam ||
+      !guideline ||
+      !cueRenderer
+    ) {
+      return;
+    }
+
+    unlockAudio();
+    cancelPointerSessionRef.current?.();
+    exitPointerLockRef.current?.();
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    helpOpenRef.current = false;
+    setHelpOpen(false);
+    fastForwardRef.current = false;
+    setFastForwarding(false);
+    ghostRef.current = null;
+    setShowOutcomeToast(false);
+
+    cueRenderer.cancelAnimation();
+    cueRenderer.setAimPose(null);
+    guideline.group.visible = false;
+
+    preReplayCameraStateRef.current = cam.getState();
+    cam.notifyShotSettled();
+    cam.setMode("orbit");
+    syncCameraUi();
+
+    const player = new ShotReplayPlayer(record, {
+      initialSpeed: DEFAULT_REPLAY_SPEED,
+      autoPlay: true,
+    });
+    replayPlayerRef.current = player;
+    isReplayActiveRef.current = true;
+    replayUiSyncAccumRef.current = 0;
+
+    const initialState = player.getState();
+    lastReplayUiMetaRef.current = {
+      isPlaying: initialState.isPlaying,
+      isFinished: initialState.isFinished,
+      speed: initialState.speed,
+    };
+    ballRenderer.resetDropState();
+    ballRenderer.sync(initialState.balls, 0);
+    setIsReplayActive(true);
+    setReplayUi(toReplayUiState(initialState));
+  }, [syncCameraUi, unlockAudio]);
+
+  const exitReplay = useCallback((): void => {
+    if (!isReplayActiveRef.current && !replayPlayerRef.current) {
+      return;
+    }
+    cancelPointerSessionRef.current?.();
+    exitPointerLockRef.current?.();
+
+    replayPlayerRef.current = null;
+    isReplayActiveRef.current = false;
+    replayUiSyncAccumRef.current = 0;
+    lastReplayUiMetaRef.current = {
+      isPlaying: false,
+      isFinished: true,
+      speed: DEFAULT_REPLAY_SPEED,
+    };
+    setIsReplayActive(false);
+    setReplayUi(null);
+
+    const cam = cameraControllerRef.current;
+    const savedCam = preReplayCameraStateRef.current;
+    preReplayCameraStateRef.current = null;
+    if (cam) {
+      cam.notifyShotSettled();
+      if (savedCam) {
+        cam.setEyeHeight(savedCam.eyeHeight);
+        cam.setOrbitFocus(savedCam.orbitFocus);
+        cam.setOrbitDistance(savedCam.orbitDistance);
+        cam.setOrbitAngles(savedCam.orbitAzimuth, savedCam.orbitPolar);
+        cam.setTopDownHeight(savedCam.topDownHeight);
+        cam.setMode(savedCam.mode);
+        setOrbitFocus(savedCam.orbitFocus);
+      }
+      syncCameraUi();
+    }
+
+    const liveSnap = snapshotRef.current;
+    const ballRenderer = ballRendererRef.current;
+    if (liveSnap && ballRenderer) {
+      ballRenderer.resetDropState();
+      ballRenderer.sync(liveSnap.balls, 0);
+    }
+
+    if (guidelineRef.current) {
+      guidelineRef.current.group.visible = true;
+    }
+    refreshAimGuide();
+  }, [refreshAimGuide, syncCameraUi]);
+
+  const handleReplayTogglePlay = useCallback((): void => {
+    const player = replayPlayerRef.current;
+    if (!player) {
+      return;
+    }
+    unlockAudio();
+    const wasFinished = player.getState().isFinished;
+    player.togglePlay();
+    const next = player.getState();
+    if (wasFinished) {
+      ballRendererRef.current?.resetDropState();
+      ballRendererRef.current?.sync(next.balls, 0);
+    }
+    replayUiSyncAccumRef.current = 0;
+    lastReplayUiMetaRef.current = {
+      isPlaying: next.isPlaying,
+      isFinished: next.isFinished,
+      speed: next.speed,
+    };
+    setReplayUi(toReplayUiState(next));
+  }, [unlockAudio]);
+
+  const handleReplayRestart = useCallback((): void => {
+    const player = replayPlayerRef.current;
+    if (!player) {
+      return;
+    }
+    unlockAudio();
+    player.restart();
+    const next = player.getState();
+    ballRendererRef.current?.resetDropState();
+    ballRendererRef.current?.sync(next.balls, 0);
+    replayUiSyncAccumRef.current = 0;
+    lastReplayUiMetaRef.current = {
+      isPlaying: next.isPlaying,
+      isFinished: next.isFinished,
+      speed: next.speed,
+    };
+    setReplayUi(toReplayUiState(next));
+  }, [unlockAudio]);
+
+  const handleReplaySpeedChange = useCallback((speed: ReplaySpeed): void => {
+    const player = replayPlayerRef.current;
+    if (!player) {
+      return;
+    }
+    player.setSpeed(speed);
+    const next = player.getState();
+    lastReplayUiMetaRef.current = {
+      isPlaying: next.isPlaying,
+      isFinished: next.isFinished,
+      speed: next.speed,
+    };
+    setReplayUi(toReplayUiState(next));
+  }, []);
+
+  const handleReplaySeek = useCallback((progress01: number): void => {
+    const player = replayPlayerRef.current;
+    if (!player) {
+      return;
+    }
+    player.seekToProgress(progress01);
+    const next = player.getState();
+    ballRendererRef.current?.resetDropState();
+    ballRendererRef.current?.sync(next.balls, 0);
+    replayUiSyncAccumRef.current = 0;
+    lastReplayUiMetaRef.current = {
+      isPlaying: next.isPlaying,
+      isFinished: next.isFinished,
+      speed: next.speed,
+    };
+    setReplayUi(toReplayUiState(next));
+  }, []);
+
+  const handleToggleHelp = useCallback((): void => {
+    setHelpOpen((prev) => {
+      const next = !prev;
+      helpOpenRef.current = next;
+      if (next) {
+        exitPointerLockRef.current?.();
+        cancelPointerSessionRef.current?.();
+      }
+      return next;
+    });
+  }, []);
+
+  const handleCloseHelp = useCallback((): void => {
+    helpOpenRef.current = false;
+    setHelpOpen(false);
+  }, []);
+
   const handleSetCameraMode = useCallback(
     (nextMode: CameraMode): void => {
       const cam = cameraControllerRef.current;
@@ -624,6 +895,8 @@ export function App() {
       const snap = snapshotRef.current;
       const aim = aimControllerRef.current;
       if (
+        !isReplayActiveRef.current &&
+        !helpOpenRef.current &&
         nextMode === "cue-line" &&
         snap?.phase === "AIMING" &&
         !strikeThrustingRef.current &&
@@ -638,7 +911,7 @@ export function App() {
   );
 
   const handleResetRack = useCallback((): void => {
-    if (strikeThrustingRef.current) {
+    if (strikeThrustingRef.current || isReplayActiveRef.current) {
       return;
     }
     const session = sessionRef.current;
@@ -652,6 +925,7 @@ export function App() {
     cancelPointerSessionRef.current?.();
     cueRendererRef.current?.cancelAnimation();
     guidelineRef.current?.invalidateTrailCache();
+    clearReplayRecord();
     setShowOutcomeToast(false);
     const nextSnap = session.resetRack();
     ballRenderer?.resetDropState();
@@ -661,11 +935,11 @@ export function App() {
     commitSnapshot(nextSnap, true);
     syncAimUi();
     syncCameraUi();
-  }, [commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
+  }, [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
 
   const handleLoadPreset = useCallback(
     (preset: RackPresetId): void => {
-      if (strikeThrustingRef.current) {
+      if (strikeThrustingRef.current || isReplayActiveRef.current) {
         return;
       }
       const session = sessionRef.current;
@@ -679,6 +953,7 @@ export function App() {
       cancelPointerSessionRef.current?.();
       cueRendererRef.current?.cancelAnimation();
       guidelineRef.current?.invalidateTrailCache();
+      clearReplayRecord();
       setShowOutcomeToast(false);
       // Escape drills strictly run under rule-break with fixed cue ball entering AIMING directly
       if (isEscapeDrillId(preset) && session.getSnapshot().rules.mode !== "rule-break") {
@@ -693,12 +968,12 @@ export function App() {
       syncAimUi();
       syncCameraUi();
     },
-    [commitSnapshot, syncAimUi, syncCameraUi, unlockAudio],
+    [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio],
   );
 
   const handleSetMode = useCallback(
     (nextMode: PracticeMode): void => {
-      if (strikeThrustingRef.current) {
+      if (strikeThrustingRef.current || isReplayActiveRef.current) {
         return;
       }
       const session = sessionRef.current;
@@ -711,6 +986,7 @@ export function App() {
       cancelPointerSessionRef.current?.();
       cueRendererRef.current?.cancelAnimation();
       guidelineRef.current?.invalidateTrailCache();
+      clearReplayRecord();
       setShowOutcomeToast(false);
       const nextSnap = session.setMode(nextMode);
       ballRenderer?.sync(nextSnap.balls, 0);
@@ -718,11 +994,11 @@ export function App() {
       commitSnapshot(nextSnap, false);
       syncAimUi();
     },
-    [commitSnapshot, syncAimUi, unlockAudio],
+    [clearReplayRecord, commitSnapshot, syncAimUi, unlockAudio],
   );
 
   const handleUndo = useCallback((): void => {
-    if (strikeThrustingRef.current) {
+    if (strikeThrustingRef.current || isReplayActiveRef.current) {
       return;
     }
     const session = sessionRef.current;
@@ -740,6 +1016,7 @@ export function App() {
     cancelPointerSessionRef.current?.();
     cueRendererRef.current?.cancelAnimation();
     guidelineRef.current?.invalidateTrailCache();
+    clearReplayRecord();
     setShowOutcomeToast(false);
     ballRenderer?.resetDropState();
     ballRenderer?.sync(result.snapshot.balls, 0);
@@ -748,7 +1025,7 @@ export function App() {
     commitSnapshot(result.snapshot, false);
     syncAimUi();
     syncCameraUi();
-  }, [commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
+  }, [clearReplayRecord, commitSnapshot, syncAimUi, syncCameraUi, unlockAudio]);
 
   const handleTipOffsetChange = useCallback(
     (next: CueTipOffset): void => {
@@ -911,19 +1188,25 @@ export function App() {
 
   const handleResolveFoul = useCallback(
     (action: FoulDecisionAction): void => {
+      if (isReplayActiveRef.current) {
+        return;
+      }
       const session = sessionRef.current;
       const ballRenderer = ballRendererRef.current;
       if (!session) {
         return;
       }
       if (session.resolveFoulDecision(action)) {
+        if (action === "miss") {
+          clearReplayRecord();
+        }
         setShowOutcomeToast(false);
         const nextSnap = session.getSnapshot();
         ballRenderer?.sync(nextSnap.balls, 0);
         commitSnapshot(nextSnap, action === "miss");
       }
     },
-    [commitSnapshot],
+    [clearReplayRecord, commitSnapshot],
   );
 
   const handleReturnPottedBall = useCallback(
@@ -1004,6 +1287,7 @@ export function App() {
       camera: pipCamera,
       getRect: () => {
         if (
+          isReplayActiveRef.current ||
           snapshotRef.current?.phase !== "SIMULATING" ||
           !showShotPipRef.current ||
           !pipViewportRef.current
@@ -1096,7 +1380,7 @@ export function App() {
     canvas.style.touchAction = "none";
 
     const requestCanvasPointerLock = (): void => {
-      if (drawerOpenRef.current) {
+      if (drawerOpenRef.current || helpOpenRef.current || isReplayActiveRef.current) {
         return;
       }
       const snap = snapshotRef.current;
@@ -1219,7 +1503,7 @@ export function App() {
     };
 
     const onPointerDown = (event: PointerEvent): void => {
-      if (strikeThrustingRef.current) {
+      if (strikeThrustingRef.current || helpOpenRef.current) {
         return;
       }
       unlockAudio();
@@ -1238,6 +1522,33 @@ export function App() {
       }
 
       const mode = cam.getMode();
+
+      // Replay mode: allow free orbit / eye-height drags without ever touching PracticeSession or Pointer Lock
+      if (isReplayActiveRef.current) {
+        pointerSessionRef.current = {
+          pointerId: event.pointerId,
+          button: event.button,
+          startX: event.clientX,
+          startY: event.clientY,
+          lastX: event.clientX,
+          lastY: event.clientY,
+          dragging: false,
+          startAimAngle: aim.getState().angleRad,
+          startPower: aim.getState().power,
+          pickedBallId: null,
+          isPowerPull: false,
+          isOrbitDrag: mode === "orbit",
+          isEyeDrag: mode === "cue-line" && event.button === 2,
+          restoredAimForOrbit: true,
+        };
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // Ignore capture failure on unsupported or synthetic events
+        }
+        return;
+      }
+
       const lockState = aim.getState().lockState;
 
       // Pointer Lock active: left click locks aim angle and releases cursor
@@ -1357,6 +1668,8 @@ export function App() {
 
       // Pointer Lock 1:1 infinite 360-degree cue-line aiming
       if (
+        !isReplayActiveRef.current &&
+        !helpOpenRef.current &&
         pointerLockedRef.current &&
         cam.getMode() === "cue-line" &&
         snap.phase === "AIMING" &&
@@ -1420,6 +1733,9 @@ export function App() {
 
       // Hover behavior when no button is held down
       if (!p) {
+        if (isReplayActiveRef.current || helpOpenRef.current) {
+          return;
+        }
         if (snap.phase === "PLACING_CUE_BALL") {
           updateGhostForPlacement(event.clientX, event.clientY);
           return;
@@ -1471,7 +1787,7 @@ export function App() {
 
       // Free-table ball drag
       if (p.pickedBallId !== null) {
-        if (snap.rules.mode !== "free-table" || snap.phase !== "AIMING") {
+        if (isReplayActiveRef.current || snap.rules.mode !== "free-table" || snap.phase !== "AIMING") {
           cancelPointerSession();
           return;
         }
@@ -1514,11 +1830,18 @@ export function App() {
             : radPerPx;
         cam.adjustOrbitByPixels(dx, dy, radPerPx, vRadPerPx);
         if (!cam.isTransitioning()) {
+          const activeReplay = isReplayActiveRef.current ? replayPlayerRef.current : null;
+          const focusCue = activeReplay
+            ? getCueBall(activeReplay.getState().balls)
+            : getCueBall(snap.balls);
+          const focusAngle = activeReplay
+            ? activeReplay.getRecord().strikeInput.angleRad
+            : aim.getState().angleRad;
           cam.syncImmediateIfIdle({
-            cueBallCore: getCueBall(snap.balls),
-            aimAngleRad: aim.getState().angleRad,
+            cueBallCore: focusCue,
+            aimAngleRad: focusAngle,
             table,
-            phase: snap.phase,
+            phase: activeReplay ? "AIMING" : snap.phase,
           });
           cam.applyToCamera(sceneManager.camera);
         }
@@ -1553,6 +1876,10 @@ export function App() {
         }
       } catch {
         // Ignore synthetic/detached pointer capture errors
+      }
+
+      if (isReplayActiveRef.current) {
+        return;
       }
 
       const snap = snapshotRef.current;
@@ -1645,7 +1972,7 @@ export function App() {
 
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
-      if (strikeThrustingRef.current) {
+      if (strikeThrustingRef.current || helpOpenRef.current) {
         return;
       }
       unlockAudio();
@@ -1677,7 +2004,20 @@ export function App() {
         return;
       }
       const key = event.key.toLowerCase();
+
+      // While help modal is open, block all game shortcuts except H and Esc
+      if (helpOpenRef.current) {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey && (key === "h" || key === "escape")) {
+          event.preventDefault();
+          handleCloseHelp();
+        }
+        return;
+      }
+
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === "z") {
+        if (isReplayActiveRef.current) {
+          return;
+        }
         event.preventDefault();
         handleUndo();
         return;
@@ -1693,6 +2033,43 @@ export function App() {
         return;
       }
 
+      if (key === "h") {
+        event.preventDefault();
+        handleToggleHelp();
+        return;
+      }
+      if (key === "escape") {
+        event.preventDefault();
+        if (isReplayActiveRef.current) {
+          exitReplay();
+          return;
+        }
+        if (drawerOpenRef.current) {
+          drawerOpenRef.current = false;
+          setDrawerOpen(false);
+          return;
+        }
+        cancelPointerSession();
+        aim.endPowerDrag();
+        aim.unlock();
+        syncAimUi();
+        refreshAimGuide();
+        return;
+      }
+      if (key === "r") {
+        event.preventDefault();
+        if (isReplayActiveRef.current) {
+          exitReplay();
+        } else {
+          enterReplay();
+        }
+        return;
+      }
+      if (key === "v") {
+        event.preventDefault();
+        handleSetShowShotPip(!showShotPipRef.current);
+        return;
+      }
       if (key === "1") {
         event.preventDefault();
         handleSetCameraMode("cue-line");
@@ -1731,6 +2108,16 @@ export function App() {
         handleToggleMute();
         return;
       }
+
+      // Replay-only controls: isolate from all live aim/session shortcuts
+      if (isReplayActiveRef.current) {
+        if (event.code === "Space") {
+          event.preventDefault();
+          handleReplayTogglePlay();
+        }
+        return;
+      }
+
       if (key === "g") {
         event.preventDefault();
         handleCycleGuidelineLevel();
@@ -1753,20 +2140,16 @@ export function App() {
         handleUndo();
         return;
       }
-      if (key === "escape") {
-        event.preventDefault();
-        cancelPointerSession();
-        aim.endPowerDrag();
-        aim.unlock();
-        syncAimUi();
-        refreshAimGuide();
-        return;
-      }
 
       if (snap.phase !== "AIMING") {
         return;
       }
 
+      if (key === "c") {
+        event.preventDefault();
+        handleTipOffsetChange({ x: 0, y: 0 });
+        return;
+      }
       if (key === "a" || event.key === "ArrowLeft") {
         event.preventDefault();
         if (aim.adjustAngleByKey(-1, event.shiftKey)) {
@@ -1841,6 +2224,50 @@ export function App() {
     // High-frequency rAF loop (zero per-frame React setState!)
     let lastRailFlag = cameraController.getState().railClearanceActive;
     sceneManager.start((dtSeconds, elapsedSeconds) => {
+      const activeReplay = replayPlayerRef.current;
+      if (isReplayActiveRef.current && activeReplay) {
+        const events = activeReplay.step(dtSeconds);
+        if (events.length > 0) {
+          soundEngine.playEvents(events);
+        }
+        const nextState = activeReplay.getState();
+        const dropDt = nextState.isPlaying
+          ? Math.min(dtSeconds, 0.05) * nextState.speed
+          : 0;
+        ballRenderer.sync(nextState.balls, dropDt);
+
+        const prevMeta = lastReplayUiMetaRef.current;
+        const metaChanged =
+          nextState.isPlaying !== prevMeta.isPlaying ||
+          nextState.isFinished !== prevMeta.isFinished ||
+          nextState.speed !== prevMeta.speed;
+
+        if (nextState.isPlaying || metaChanged) {
+          replayUiSyncAccumRef.current += dtSeconds;
+          if (metaChanged || replayUiSyncAccumRef.current >= REPLAY_UI_SYNC_INTERVAL_SEC) {
+            replayUiSyncAccumRef.current = 0;
+            lastReplayUiMetaRef.current = {
+              isPlaying: nextState.isPlaying,
+              isFinished: nextState.isFinished,
+              speed: nextState.speed,
+            };
+            setReplayUi(toReplayUiState(nextState));
+          }
+        } else {
+          replayUiSyncAccumRef.current = 0;
+        }
+
+        const replayCue = getCueBall(nextState.balls);
+        cameraController.update(dtSeconds, {
+          cueBallCore: replayCue,
+          aimAngleRad: activeReplay.getRecord().strikeInput.angleRad,
+          table,
+          phase: "AIMING",
+        });
+        cameraController.applyToCamera(sceneManager.camera);
+        return;
+      }
+
       const curSnap = snapshotRef.current;
       if (!curSnap) {
         return;
@@ -1947,11 +2374,21 @@ export function App() {
       fastForwardRef.current = false;
       strikeThrustingRef.current = false;
       isDraggingBallRef.current = false;
+      replayPlayerRef.current = null;
+      isReplayActiveRef.current = false;
+      helpOpenRef.current = false;
     };
   }, [
     commitSnapshot,
+    enterReplay,
+    exitReplay,
+    handleCloseHelp,
     handleCycleGuidelineLevel,
+    handleReplayTogglePlay,
     handleSetCameraMode,
+    handleSetShowShotPip,
+    handleTipOffsetChange,
+    handleToggleHelp,
     handleToggleMute,
     handleToggleShowShotTrail,
     handleUndo,
@@ -2016,6 +2453,11 @@ export function App() {
     isPointerLocked,
     strikeThrusting,
   );
+  const canEnterReplay =
+    hasReplayRecord &&
+    !isReplayActive &&
+    phase !== "SIMULATING" &&
+    !strikeThrusting;
   const eyeCm = Math.round(eyeHeightMeters * 100);
   const powerPct = Math.round(aimState.power * 100);
 
@@ -2029,6 +2471,7 @@ export function App() {
           <button
             type="button"
             className={`hud-btn ${drawerOpen ? "is-active" : ""}`}
+            disabled={isReplayActive}
             onClick={() =>
               setDrawerOpen((v) => {
                 const next = !v;
@@ -2047,7 +2490,7 @@ export function App() {
           <button
             type="button"
             className={`mode-badge ${rules.mode === "free-table" ? "is-free" : ""}`}
-            disabled={strikeThrusting}
+            disabled={strikeThrusting || isReplayActive}
             onClick={() =>
               handleSetMode(rules.mode === "rule-break" ? "free-table" : "rule-break")
             }
@@ -2100,11 +2543,20 @@ export function App() {
         </div>
 
         <div className="hud-top-right">
-          {fastForwarding && <span className="ff-pill">3x 快进</span>}
+          {fastForwarding && !isReplayActive && <span className="ff-pill">3x 快进</span>}
+          <button
+            type="button"
+            className={`hud-btn ${isReplayActive ? "is-active" : ""}`}
+            disabled={isReplayActive ? false : !canEnterReplay}
+            onClick={() => (isReplayActive ? exitReplay() : enterReplay())}
+            title={isReplayActive ? "退出慢放回放 (R / Esc)" : "慢放回放上一杆 (R)"}
+          >
+            {isReplayActive ? "退出回放" : "回放 (R)"}
+          </button>
           <button
             type="button"
             className="hud-btn"
-            disabled={!snapshot.canUndo || strikeThrusting}
+            disabled={!snapshot.canUndo || strikeThrusting || isReplayActive}
             onClick={handleUndo}
             title="悔杆（Z / Ctrl+Z）"
           >
@@ -2113,7 +2565,7 @@ export function App() {
           <button
             type="button"
             className="hud-btn"
-            disabled={strikeThrusting}
+            disabled={strikeThrusting || isReplayActive}
             onClick={handleResetRack}
             title="重新摆开当前阵型"
           >
@@ -2127,11 +2579,20 @@ export function App() {
           >
             {muted ? "已静音" : "音效"}
           </button>
+          <button
+            type="button"
+            className={`hud-btn help-icon-btn ${helpOpen ? "is-active" : ""}`}
+            onClick={handleToggleHelp}
+            title="快捷键与操作指南 (H)"
+            aria-label="快捷键与操作指南"
+          >
+            ?
+          </button>
         </div>
       </header>
 
       {/* Left collapsible drawer (collapsed by default) */}
-      {drawerOpen && (
+      {drawerOpen && !isReplayActive && (
         <aside className="hud-drawer" aria-label="训练与设置">
           <section className="drawer-section">
             <h2 className="drawer-heading">模式</h2>
@@ -2233,7 +2694,7 @@ export function App() {
           </section>
 
           <section className="drawer-section">
-            <h2 className="drawer-heading">出杆俯视小窗</h2>
+            <h2 className="drawer-heading">出杆俯视小窗（V 切换）</h2>
             <div className="seg-row">
               <button
                 type="button"
@@ -2347,7 +2808,7 @@ export function App() {
       )}
 
       {/* Top-right live overhead PiP during shot simulation */}
-      {phase === "SIMULATING" && showShotPip && (
+      {phase === "SIMULATING" && showShotPip && !isReplayActive && (
         <aside className="shot-pip-card" aria-label="实时俯视小窗">
           <div className="shot-pip-head">
             <span className="shot-pip-dot" />
@@ -2358,7 +2819,7 @@ export function App() {
       )}
 
       {/* Contextual floating overlays */}
-      {showManualColorBar && (
+      {!isReplayActive && showManualColorBar && (
         <div className="overlay-bar">
           <span className="overlay-label">指球（彩球）：</span>
           {availableColors.map((color) => (
@@ -2376,7 +2837,7 @@ export function App() {
         </div>
       )}
 
-      {rules.mode === "rule-break" && phase === "AIMING" && rules.isFreeBallActive && (
+      {!isReplayActive && rules.mode === "rule-break" && phase === "AIMING" && rules.isFreeBallActive && (
         <div className={`overlay-bar ${needFreeBallPick ? "is-emerald" : ""}`}>
           <span className="overlay-label">
             {needFreeBallPick ? "自由球 · 请指定目标球：" : "自由球已指定："}
@@ -2398,7 +2859,7 @@ export function App() {
         </div>
       )}
 
-      {phase === "FOUL_DECISION" && rules.pendingFoulDecision && (
+      {!isReplayActive && phase === "FOUL_DECISION" && rules.pendingFoulDecision && (
         <div className="foul-card" role="dialog" aria-label="犯规决策">
           <div className="foul-card-head">
             <span className="foul-title">犯规判罚</span>
@@ -2443,7 +2904,7 @@ export function App() {
         </div>
       )}
 
-      {phase === "FRAME_OVER" && (
+      {!isReplayActive && phase === "FRAME_OVER" && (
         <div className="frame-over-bar">
           <span>
             本局结束 · 比分 {rules.frameScore} : {rules.opponentScore} · 最高单杆{" "}
@@ -2459,7 +2920,8 @@ export function App() {
         </div>
       )}
 
-      {showOutcomeToast &&
+      {!isReplayActive &&
+        showOutcomeToast &&
         phase === "AIMING" &&
         rules.lastOutcome &&
         (rules.lastOutcome.isFoul || rules.lastOutcome.pointsScored > 0) && (
@@ -2473,7 +2935,7 @@ export function App() {
         )}
 
       {/* Free-table pocket tray (bottom-left) */}
-      {rules.mode === "free-table" && pottedBalls.length > 0 && (
+      {!isReplayActive && rules.mode === "free-table" && pottedBalls.length > 0 && (
         <div className="pocket-tray" aria-label="落袋球托盘">
           <span className="tray-label">落袋球（点击放回）：</span>
           <div className="tray-list">
@@ -2492,121 +2954,280 @@ export function App() {
         </div>
       )}
 
-      {/* Bottom-center camera bar & dynamic single-line hint */}
-      <footer className="hud-bottom-center">
-        <div className="camera-row">
-          <div className="seg-row" role="group" aria-label="机位切换">
-            {CAMERA_MODE_OPTIONS.map((opt) => (
+      {/* Replay playback dock */}
+      {isReplayActive && replayUi && (
+        <section className="replay-dock" aria-label="慢放回放控制台">
+          <div className="replay-controls-row">
+            <span className="replay-badge">慢放回放</span>
+            <button
+              type="button"
+              className="hud-btn hud-btn-primary"
+              onClick={handleReplayTogglePlay}
+              title="播放 / 暂停 (Space)"
+            >
+              {replayUi.isPlaying ? "暂停 (Space)" : replayUi.isFinished ? "重播 (Space)" : "播放 (Space)"}
+            </button>
+            <button
+              type="button"
+              className="hud-btn"
+              onClick={handleReplayRestart}
+              title="从头重播"
+            >
+              重播
+            </button>
+            <div className="guideline-seg" role="group" aria-label="回放倍速">
+              {REPLAY_SPEEDS.map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  className={`guideline-pill-btn ${replayUi.speed === spd ? "is-active" : ""}`}
+                  onClick={() => handleReplaySpeedChange(spd)}
+                >
+                  {spd}x
+                </button>
+              ))}
+            </div>
+            <span className="hud-bar-divider" aria-hidden="true" />
+            <div className="seg-row" role="group" aria-label="回放机位">
+              {CAMERA_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`hud-btn ${cameraMode === opt.id ? "is-active" : ""}`}
+                  onClick={() => handleSetCameraMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {cameraMode === "orbit" && (
               <button
-                key={opt.id}
                 type="button"
-                className={`hud-btn ${cameraMode === opt.id ? "is-active" : ""}`}
-                onClick={() => handleSetCameraMode(opt.id)}
+                className="hud-btn"
+                onClick={() =>
+                  handleSetOrbitFocus(orbitFocus === "table" ? "cue-ball" : "table")
+                }
+                title="切换环绕聚焦中心"
               >
-                {opt.label}
+                聚焦：{orbitFocus === "table" ? "球台" : "母球"}
               </button>
-            ))}
+            )}
+            <button
+              type="button"
+              className="hud-btn is-amber"
+              onClick={exitReplay}
+              title="退出回放 (Esc / R)"
+            >
+              退出回放 (Esc)
+            </button>
           </div>
-          {cameraMode === "cue-line" && (
-            <span className={`eye-chip ${railClearanceActive ? "is-lifted" : ""}`}>
-              眼高 {eyeCm}cm{railClearanceActive ? " · 贴库抬升" : ""}
+          <div className="replay-timeline-row">
+            <input
+              type="range"
+              className="replay-timeline"
+              min={0}
+              max={1}
+              step={0.001}
+              value={replayUi.progress}
+              aria-label="回放进度"
+              onChange={(event) => handleReplaySeek(Number(event.target.value))}
+              onPointerUp={(event) => event.currentTarget.blur()}
+            />
+            <span className="replay-timecode">
+              {formatReplayTime(replayUi.currentTime)} / {formatReplayTime(replayUi.totalDuration)}
             </span>
-          )}
-          <span className="hud-bar-divider" aria-hidden="true" />
-          <div className="guideline-seg" role="group" aria-label="瞄准辅助线档位">
-            {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={`guideline-pill-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
-                onClick={() => handleSetGuidelineLevel(opt.value)}
-                title={`辅助线：${opt.label}（快捷键 G 循环切换）`}
-              >
-                {opt.label}
-              </button>
-            ))}
           </div>
-        </div>
-        <p className="hint-line">{hintText}</p>
-      </footer>
+        </section>
+      )}
+
+      {/* Bottom-center camera bar & dynamic single-line hint */}
+      {!isReplayActive && (
+        <footer className="hud-bottom-center">
+          <div className="camera-row">
+            <div className="seg-row" role="group" aria-label="机位切换">
+              {CAMERA_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`hud-btn ${cameraMode === opt.id ? "is-active" : ""}`}
+                  onClick={() => handleSetCameraMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {cameraMode === "cue-line" && (
+              <span className={`eye-chip ${railClearanceActive ? "is-lifted" : ""}`}>
+                眼高 {eyeCm}cm{railClearanceActive ? " · 贴库抬升" : ""}
+              </span>
+            )}
+            <span className="hud-bar-divider" aria-hidden="true" />
+            <div className="guideline-seg" role="group" aria-label="瞄准辅助线档位">
+              {GUIDELINE_LEVEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`guideline-pill-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
+                  onClick={() => handleSetGuidelineLevel(opt.value)}
+                  title={`辅助线：${opt.label}（快捷键 G 循环切换）`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="hint-line">{hintText}</p>
+        </footer>
+      )}
 
       {/* Bottom-right compact shot console */}
-      <div className="shot-console" aria-label="击球控制台">
-        <div className={`power-box ${aimState.lockState === "locked" ? "is-locked" : ""}`}>
-          <div className="power-head">
-            <span className="power-title">力度</span>
-            <span className="power-pace">{getPaceLabel(aimState.power)}</span>
-            <span className="power-pct">{powerPct}%</span>
-          </div>
-          <input
-            type="range"
-            className="power-slider"
-            min={0.02}
-            max={1}
-            step={0.01}
-            value={aimState.power}
-            disabled={phase !== "AIMING" || strikeThrusting}
-            onChange={(event) => handlePowerSliderChange(Number(event.target.value))}
-            onPointerUp={(event) => event.currentTarget.blur()}
-          />
-          <div className="shot-btn-row">
-            {aimState.lockState === "unlocked" ? (
-              <button
-                type="button"
-                className="hud-btn hud-btn-primary shot-main-btn"
-                disabled={phase !== "AIMING" || strikeThrusting}
-                onClick={() => {
-                  unlockAudio();
-                  aimControllerRef.current?.lock();
-                  syncAimUi();
-                  refreshAimGuide();
-                }}
-              >
-                锁定方向
-              </button>
-            ) : (
-              <>
+      {!isReplayActive && (
+        <div className="shot-console" aria-label="击球控制台">
+          <div className={`power-box ${aimState.lockState === "locked" ? "is-locked" : ""}`}>
+            <div className="power-head">
+              <span className="power-title">力度</span>
+              <span className="power-pace">{getPaceLabel(aimState.power)}</span>
+              <span className="power-pct">{powerPct}%</span>
+            </div>
+            <input
+              type="range"
+              className="power-slider"
+              min={0.02}
+              max={1}
+              step={0.01}
+              value={aimState.power}
+              disabled={phase !== "AIMING" || strikeThrusting}
+              onChange={(event) => handlePowerSliderChange(Number(event.target.value))}
+              onPointerUp={(event) => event.currentTarget.blur()}
+            />
+            <div className="shot-btn-row">
+              {aimState.lockState === "unlocked" ? (
                 <button
                   type="button"
                   className="hud-btn hud-btn-primary shot-main-btn"
-                  disabled={phase !== "AIMING" || needFreeBallPick || strikeThrusting}
-                  onClick={performStrike}
-                >
-                  出杆
-                </button>
-                <button
-                  type="button"
-                  className="hud-btn"
-                  disabled={strikeThrusting}
+                  disabled={phase !== "AIMING" || strikeThrusting}
                   onClick={() => {
-                    aimControllerRef.current?.unlock();
+                    unlockAudio();
+                    aimControllerRef.current?.lock();
                     syncAimUi();
                     refreshAimGuide();
-                    if (cameraControllerRef.current?.getMode() === "cue-line") {
-                      requestPointerLockRef.current?.();
-                    }
                   }}
                 >
-                  解锁
+                  锁定方向
                 </button>
-              </>
-            )}
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="hud-btn hud-btn-primary shot-main-btn"
+                    disabled={phase !== "AIMING" || needFreeBallPick || strikeThrusting}
+                    onClick={performStrike}
+                  >
+                    出杆
+                  </button>
+                  <button
+                    type="button"
+                    className="hud-btn"
+                    disabled={strikeThrusting}
+                    onClick={() => {
+                      aimControllerRef.current?.unlock();
+                      syncAimUi();
+                      refreshAimGuide();
+                      if (cameraControllerRef.current?.getMode() === "cue-line") {
+                        requestPointerLockRef.current?.();
+                      }
+                    }}
+                  >
+                    解锁
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <CueTipControl
+            offset={aimState.tipOffset}
+            maxTipOffsetRatio={snapshot.physics.maxTipOffsetRatio}
+            minTipY={cueClearanceUi.minTipY}
+            elevationDeg={cueClearanceUi.elevationDeg}
+            blockedBy={cueClearanceUi.blockedBy}
+            stunGuide={stunGuide}
+            disabled={phase !== "AIMING" || strikeThrusting}
+            enableKeyboardShortcuts={false}
+            sizePx={104}
+            onChange={handleTipOffsetChange}
+          />
+        </div>
+      )}
+
+      {/* Keyboard shortcuts & help modal */}
+      {helpOpen && (
+        <div
+          className="help-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="快捷键与操作指南"
+          onClick={handleCloseHelp}
+        >
+          <div
+            className="help-modal"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="help-modal-head">
+              <h2 className="help-modal-title">快捷键与操作指南</h2>
+              <button
+                type="button"
+                className="hud-btn"
+                onClick={handleCloseHelp}
+                title="关闭 (H / Esc)"
+              >
+                关闭 (Esc)
+              </button>
+            </div>
+            <div className="help-modal-grid">
+              <section className="help-group">
+                <h3 className="help-group-title">瞄准与出杆</h3>
+                <dl className="help-list">
+                  <div className="help-item"><dt><kbd>A</kbd> / <kbd>D</kbd> / <kbd>←</kbd> <kbd>→</kbd></dt><dd>微调出杆方向（按住 <kbd>Shift</kbd> 精调）</dd></div>
+                  <div className="help-item"><dt><kbd>W</kbd> / <kbd>S</kbd> / <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>调节击球力度（按住 <kbd>Shift</kbd> 精调）</dd></div>
+                  <div className="help-item"><dt><kbd>C</kbd></dt><dd>一键归中母球击球点</dd></div>
+                  <div className="help-item"><dt>左键</dt><dd>锁定方向 / 锁定态下点击出杆（左拖拉杆调力不出杆）</dd></div>
+                  <div className="help-item"><dt><kbd>Space</kbd></dt><dd>方向锁定态下出杆击球</dd></div>
+                  <div className="help-item"><dt>右键 / <kbd>Esc</kbd></dt><dd>解锁方向或取消拖拽</dd></div>
+                </dl>
+              </section>
+              <section className="help-group">
+                <h3 className="help-group-title">镜头与视图</h3>
+                <dl className="help-list">
+                  <div className="help-item"><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>贴杆 / 环绕 / 顶视机位切换</dd></div>
+                  <div className="help-item"><dt><kbd>Q</kbd> / <kbd>E</kbd></dt><dd>贴杆视角下降低 / 抬高眼位</dd></div>
+                  <div className="help-item"><dt>滚轮</dt><dd>贴杆调眼高，环绕 / 顶视缩放镜头</dd></div>
+                  <div className="help-item"><dt><kbd>V</kbd></dt><dd>切换出杆实时俯视小窗（PiP）</dd></div>
+                  <div className="help-item"><dt><kbd>G</kbd></dt><dd>循环切换辅助线档位（新手 / 练习 / 标准 / 硬核）</dd></div>
+                  <div className="help-item"><dt><kbd>T</kbd></dt><dd>显示 / 隐藏上一杆轨迹残影</dd></div>
+                </dl>
+              </section>
+              <section className="help-group">
+                <h3 className="help-group-title">训练与回放</h3>
+                <dl className="help-list">
+                  <div className="help-item"><dt><kbd>R</kbd></dt><dd>进入 / 退出确定性慢放回放</dd></div>
+                  <div className="help-item"><dt><kbd>Space</kbd>（回放中）</dt><dd>播放 / 暂停慢放回放</dd></div>
+                  <div className="help-item"><dt>按住 <kbd>F</kbd></dt><dd>球体运行时 3x 快进模拟</dd></div>
+                  <div className="help-item"><dt><kbd>Z</kbd> / <kbd>Ctrl+Z</kbd></dt><dd>悔杆恢复上一杆前局面</dd></div>
+                </dl>
+              </section>
+              <section className="help-group">
+                <h3 className="help-group-title">系统控制</h3>
+                <dl className="help-list">
+                  <div className="help-item"><dt><kbd>M</kbd></dt><dd>全局静音 / 取消静音</dd></div>
+                  <div className="help-item"><dt><kbd>H</kbd></dt><dd>打开 / 关闭快捷键与操作指南</dd></div>
+                  <div className="help-item"><dt><kbd>Esc</kbd></dt><dd>按优先级关闭弹窗 → 退出回放 → 收起菜单 → 解锁</dd></div>
+                </dl>
+              </section>
+            </div>
           </div>
         </div>
-
-        <CueTipControl
-          offset={aimState.tipOffset}
-          maxTipOffsetRatio={snapshot.physics.maxTipOffsetRatio}
-          minTipY={cueClearanceUi.minTipY}
-          elevationDeg={cueClearanceUi.elevationDeg}
-          blockedBy={cueClearanceUi.blockedBy}
-          stunGuide={stunGuide}
-          disabled={phase !== "AIMING" || strikeThrusting}
-          enableKeyboardShortcuts={false}
-          sizePx={104}
-          onChange={handleTipOffsetChange}
-        />
-      </div>
+      )}
     </div>
   );
 }
