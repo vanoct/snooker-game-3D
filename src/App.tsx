@@ -39,6 +39,10 @@ import {
   type PostShotCameraPolicy,
 } from "./renderer3d/cameraController";
 import {
+  buildCrucibleArena,
+  type BuiltCrucibleArena,
+} from "./renderer3d/crucibleArena";
+import {
   computeCueClearance,
   type CueObstacleSource,
 } from "./renderer3d/cueClearance";
@@ -58,8 +62,19 @@ import {
   saveShowShotTrail,
   type GuidelineLevel,
 } from "./renderer3d/guideline3d";
+import {
+  QUALITY_TIER_OPTIONS,
+  getQualityProfile,
+  loadSavedQualityTier,
+  saveQualityTier,
+  type QualityTier,
+} from "./renderer3d/qualityProfile";
 import { SceneManager } from "./renderer3d/sceneManager";
-import { buildSnookerTable, RAIL_OUTER_MARGIN_METERS } from "./renderer3d/tableBuilder";
+import {
+  buildSnookerTable,
+  RAIL_OUTER_MARGIN_METERS,
+  type BuiltTable3D,
+} from "./renderer3d/tableBuilder";
 import {
   clientPointToNdc,
   pickBallAtRay,
@@ -240,6 +255,8 @@ export function App() {
   const sessionRef = useRef<PracticeSession | null>(null);
   const geometryRef = useRef<TableGeometry | null>(null);
   const sceneManagerRef = useRef<SceneManager | null>(null);
+  const builtTableRef = useRef<BuiltTable3D | null>(null);
+  const crucibleArenaRef = useRef<BuiltCrucibleArena | null>(null);
   const ballRendererRef = useRef<BallRenderer | null>(null);
   const guidelineRef = useRef<Guideline3D | null>(null);
   const cueRendererRef = useRef<CueRenderer | null>(null);
@@ -253,6 +270,7 @@ export function App() {
   const shiftDownRef = useRef<boolean>(false);
   const cancelPointerSessionRef = useRef<(() => void) | null>(null);
   const pointerLockedRef = useRef<boolean>(false);
+  const pointerLockSkipEventsRef = useRef<number>(0);
   const drawerOpenRef = useRef<boolean>(false);
   const requestPointerLockRef = useRef<(() => void) | null>(null);
   const exitPointerLockRef = useRef<(() => void) | null>(null);
@@ -304,6 +322,11 @@ export function App() {
   const [eyeHeightMeters, setEyeHeightMeters] = useState<number>(0.24);
   const [railClearanceActive, setRailClearanceActive] = useState<boolean>(false);
   const [cueStyle, setCueStyle] = useState<CueBallStyle>("pro-cup");
+  const [qualityTier, setQualityTier] = useState<QualityTier>(() =>
+    loadSavedQualityTier(),
+  );
+  const qualityTierRef = useRef<QualityTier>(qualityTier);
+  qualityTierRef.current = qualityTier;
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   drawerOpenRef.current = drawerOpen;
   const [muted, setMuted] = useState<boolean>(false);
@@ -820,6 +843,19 @@ export function App() {
     ballRendererRef.current?.setCueBallStyle(nextStyle);
   }, []);
 
+  const handleSetQualityTier = useCallback((nextTier: QualityTier): void => {
+    qualityTierRef.current = nextTier;
+    setQualityTier(nextTier);
+    saveQualityTier(nextTier);
+    const profile = getQualityProfile(nextTier);
+    const sceneManager = sceneManagerRef.current;
+    sceneManager?.applyQuality(profile);
+    const maxAnisotropy = sceneManager?.getMaxAnisotropy();
+    builtTableRef.current?.applyQuality(profile, maxAnisotropy);
+    crucibleArenaRef.current?.applyQuality(profile, maxAnisotropy);
+    ballRendererRef.current?.applyQuality(profile, maxAnisotropy);
+  }, []);
+
   const handleSetPostShotPolicy = useCallback(
     (policy: PostShotCameraPolicy): void => {
       cameraControllerRef.current?.setPostShotPolicy(policy);
@@ -944,8 +980,10 @@ export function App() {
     soundEngine.setMuted(mutedRef.current);
     soundEngineRef.current = soundEngine;
 
-    const sceneManager = new SceneManager({ container });
+    const initialQuality = getQualityProfile(qualityTierRef.current);
+    const sceneManager = new SceneManager({ container, initialQuality });
     sceneManagerRef.current = sceneManager;
+    const maxAnisotropy = sceneManager.getMaxAnisotropy();
 
     const fullTableWidth = table.width + 2 * RAIL_OUTER_MARGIN_METERS;
     const fullTableHeight = table.height + 2 * RAIL_OUTER_MARGIN_METERS;
@@ -1002,10 +1040,21 @@ export function App() {
       },
     });
 
-    const builtTable = buildSnookerTable(table);
+    const builtTable = buildSnookerTable(table, initialQuality, maxAnisotropy);
+    builtTableRef.current = builtTable;
     sceneManager.scene.add(builtTable.group);
 
-    const ballRenderer = new BallRenderer(table, geometry.pockets, "pro-cup");
+    const crucibleArena = buildCrucibleArena(initialQuality, maxAnisotropy);
+    crucibleArenaRef.current = crucibleArena;
+    sceneManager.scene.add(crucibleArena.group);
+
+    const ballRenderer = new BallRenderer(
+      table,
+      geometry.pockets,
+      "pro-cup",
+      initialQuality,
+      maxAnisotropy,
+    );
     sceneManager.scene.add(ballRenderer.group);
     ballRendererRef.current = ballRenderer;
 
@@ -1099,6 +1148,7 @@ export function App() {
     const onPointerLockChange = (): void => {
       const locked = document.pointerLockElement === canvas;
       pointerLockedRef.current = locked;
+      pointerLockSkipEventsRef.current = locked ? 2 : 0;
       setIsPointerLocked(locked);
       if (!locked) {
         cancelPointerSession();
@@ -1107,6 +1157,7 @@ export function App() {
 
     const onPointerLockError = (): void => {
       pointerLockedRef.current = false;
+      pointerLockSkipEventsRef.current = 0;
       setIsPointerLocked(false);
       cancelPointerSession();
     };
@@ -1311,6 +1362,20 @@ export function App() {
         snap.phase === "AIMING" &&
         aim.getState().lockState === "unlocked"
       ) {
+        if (pointerLockSkipEventsRef.current > 0) {
+          pointerLockSkipEventsRef.current -= 1;
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const maxDelta = Math.min(160, Math.max(80, rect.width * 0.2));
+        if (
+          !Number.isFinite(event.movementX) ||
+          !Number.isFinite(event.movementY) ||
+          Math.abs(event.movementX) > maxDelta ||
+          Math.abs(event.movementY) > maxDelta
+        ) {
+          return;
+        }
         if (p && event.pointerId !== p.pointerId) {
           return;
         }
@@ -1333,7 +1398,6 @@ export function App() {
         }
         const dxMove = event.movementX;
         if (dxMove !== 0) {
-          const rect = canvas.getBoundingClientRect();
           const radPerPx = computeOneToOneRadiansPerPixel(
             sceneManager.camera,
             rect.width,
@@ -1866,6 +1930,9 @@ export function App() {
       ballRenderer.dispose();
       ballRendererRef.current = null;
       builtTable.dispose();
+      builtTableRef.current = null;
+      crucibleArena.dispose();
+      crucibleArenaRef.current = null;
       sceneManager.dispose();
       sceneManagerRef.current = null;
       cameraControllerRef.current = null;
@@ -2243,6 +2310,25 @@ export function App() {
                 纯白母球
               </button>
             </div>
+          </section>
+
+          <section className="drawer-section">
+            <h2 className="drawer-heading">画面质量</h2>
+            <div className="drawer-grid-3">
+              {QUALITY_TIER_OPTIONS.map((opt) => (
+                <button
+                  key={opt.tier}
+                  type="button"
+                  className={`hud-btn ${qualityTier === opt.tier ? "is-active" : ""}`}
+                  onClick={() => handleSetQualityTier(opt.tier)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <p className="drawer-note">
+              {getQualityProfile(qualityTier).description}
+            </p>
           </section>
 
           <section className="drawer-section">

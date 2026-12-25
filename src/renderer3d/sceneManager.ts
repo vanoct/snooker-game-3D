@@ -1,8 +1,16 @@
 import * as THREE from "three";
+import { LightingEnv } from "./lightingEnv";
+import {
+  DEFAULT_QUALITY_TIER,
+  getQualityProfile,
+  type QualityProfile,
+  type ShadowMapTypeName,
+} from "./qualityProfile";
 
 export interface SceneManagerOptions {
   readonly container: HTMLElement;
   readonly maxPixelRatio?: number;
+  readonly initialQuality?: QualityProfile;
   readonly backgroundColor?: number;
   readonly cameraFovDeg?: number;
   readonly cameraNear?: number;
@@ -23,6 +31,10 @@ export interface PipViewportConfig {
 }
 
 const MAX_FRAME_DT_SECONDS = 0.05;
+
+function toThreeShadowMapType(name: ShadowMapTypeName): THREE.ShadowMapType {
+  return name === "pcf-soft" ? THREE.PCFSoftShadowMap : THREE.BasicShadowMap;
+}
 
 function disposeMaterial(
   material: THREE.Material,
@@ -47,10 +59,12 @@ export class SceneManager {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly renderer: THREE.WebGLRenderer;
+  public readonly lightingEnv: LightingEnv;
   public readonly lightRig: THREE.Group;
 
   private readonly container: HTMLElement;
-  private readonly maxPixelRatio: number;
+  private minPixelRatio: number;
+  private maxPixelRatio: number;
   private readonly resizeObserver: ResizeObserver;
   private rafId: number | null = null;
   private lastTimeMs: number | null = null;
@@ -63,10 +77,19 @@ export class SceneManager {
 
   constructor(options: SceneManagerOptions) {
     this.container = options.container;
-    this.maxPixelRatio = Math.max(1, options.maxPixelRatio ?? 2);
+    const initialQuality =
+      options.initialQuality ?? getQualityProfile(DEFAULT_QUALITY_TIER);
+    this.maxPixelRatio = Math.max(
+      1,
+      options.maxPixelRatio ?? initialQuality.maxPixelRatio,
+    );
+    this.minPixelRatio = Math.min(
+      this.maxPixelRatio,
+      Math.max(1, initialQuality.minPixelRatio),
+    );
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(options.backgroundColor ?? 0x0b1210);
+    this.scene.background = new THREE.Color(options.backgroundColor ?? 0x0b1411);
 
     const initialWidth = Math.max(1, this.container.clientWidth);
     const initialHeight = Math.max(1, this.container.clientHeight);
@@ -86,11 +109,13 @@ export class SceneManager {
       powerPreference: "high-performance",
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 0.94;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.maxPixelRatio));
+    this.renderer.shadowMap.enabled = initialQuality.shadowsEnabled;
+    this.renderer.shadowMap.type = toThreeShadowMapType(
+      initialQuality.shadowMapType,
+    );
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
     this.renderer.setSize(initialWidth, initialHeight, false);
 
     const canvas = this.renderer.domElement;
@@ -99,8 +124,8 @@ export class SceneManager {
     canvas.style.display = "block";
     this.container.appendChild(canvas);
 
-    this.lightRig = this.createLightRig();
-    this.scene.add(this.lightRig);
+    this.lightingEnv = new LightingEnv(this.scene, this.renderer, initialQuality);
+    this.lightRig = this.lightingEnv.lightRig;
 
     this.resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -111,40 +136,73 @@ export class SceneManager {
     this.resizeObserver.observe(this.container);
   }
 
-  private createLightRig(): THREE.Group {
-    const rig = new THREE.Group();
-    rig.name = "snooker-light-rig";
+  private computeEffectivePixelRatio(): number {
+    const rawDpr = Math.min(
+      this.maxPixelRatio,
+      Math.max(window.devicePixelRatio || 1, this.minPixelRatio),
+    );
+    if (this.viewportWidth > 0 && this.viewportHeight > 0) {
+      const maxDim = Math.min(
+        4096,
+        this.renderer.capabilities.maxTextureSize || 4096,
+      );
+      const safeDpr = Math.min(
+        maxDim / this.viewportWidth,
+        maxDim / this.viewportHeight,
+      );
+      return safeDpr > 0 ? Math.min(rawDpr, safeDpr) : rawDpr;
+    }
+    return rawDpr;
+  }
 
-    const hemi = new THREE.HemisphereLight(0xdce8e0, 0x16241d, 0.78);
-    rig.add(hemi);
+  public getMaxAnisotropy(): number {
+    return this.renderer.capabilities.getMaxAnisotropy();
+  }
 
-    const key = new THREE.DirectionalLight(0xfff6e5, 2.2);
-    key.position.set(0, 3.2, 0.35);
-    key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
-    key.shadow.camera.left = -2.2;
-    key.shadow.camera.right = 2.2;
-    key.shadow.camera.top = 1.3;
-    key.shadow.camera.bottom = -1.3;
-    key.shadow.camera.near = 1.0;
-    key.shadow.camera.far = 5.0;
-    key.shadow.bias = -0.0004;
-    key.shadow.normalBias = 0.008;
-    rig.add(key);
+  public applyQuality(profile: QualityProfile): void {
+    if (this.disposed) {
+      return;
+    }
 
-    const lampLeft = new THREE.PointLight(0xfff4de, 1.8, 8, 2);
-    lampLeft.position.set(-0.95, 1.85, 0);
-    rig.add(lampLeft);
+    const nextShadowType = toThreeShadowMapType(profile.shadowMapType);
+    const shadowChanged =
+      this.renderer.shadowMap.enabled !== profile.shadowsEnabled ||
+      this.renderer.shadowMap.type !== nextShadowType;
 
-    const lampRight = new THREE.PointLight(0xfff4de, 1.8, 8, 2);
-    lampRight.position.set(0.95, 1.85, 0);
-    rig.add(lampRight);
+    this.maxPixelRatio = Math.max(1, profile.maxPixelRatio);
+    this.minPixelRatio = Math.min(
+      this.maxPixelRatio,
+      Math.max(1, profile.minPixelRatio),
+    );
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
+    this.renderer.setSize(this.viewportWidth, this.viewportHeight, false);
 
-    const rim = new THREE.DirectionalLight(0xc2d9ff, 0.55);
-    rim.position.set(-2.5, 1.6, -2.0);
-    rig.add(rim);
+    this.renderer.shadowMap.enabled = profile.shadowsEnabled;
+    this.renderer.shadowMap.type = nextShadowType;
 
-    return rig;
+    this.lightingEnv.applyQuality(profile);
+
+    if (shadowChanged) {
+      const flagged = new Set<THREE.Material>();
+      this.scene.traverse((obj) => {
+        if (!("material" in obj) || !obj.material) {
+          return;
+        }
+        const mat = obj.material as THREE.Material | THREE.Material[];
+        const list = Array.isArray(mat) ? mat : [mat];
+        for (const item of list) {
+          if (
+            !flagged.has(item) &&
+            (item instanceof THREE.MeshStandardMaterial ||
+              item instanceof THREE.MeshPhysicalMaterial)
+          ) {
+            flagged.add(item);
+            item.needsUpdate = true;
+          }
+        }
+      });
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   public setPipViewport(config: PipViewportConfig | null): void {
@@ -165,7 +223,7 @@ export class SceneManager {
     this.viewportHeight = height;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.maxPixelRatio));
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
     this.renderer.setSize(width, height, false);
   }
 
@@ -252,6 +310,7 @@ export class SceneManager {
     this.pipConfig = null;
     this.stop();
     this.resizeObserver.disconnect();
+    this.lightingEnv.dispose();
 
     const disposedGeometries = new Set<THREE.BufferGeometry>();
     const disposedMaterials = new Set<THREE.Material>();

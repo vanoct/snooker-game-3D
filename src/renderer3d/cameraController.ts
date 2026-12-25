@@ -60,6 +60,7 @@ export interface CameraControllerState {
   readonly orbitPolar: number;
   readonly orbitAzimuth: number;
   readonly topDownHeight: number;
+  readonly topDownOrientation: PostShotOverheadOrientation;
   readonly postShotOverheadHeight: number;
   readonly postShotVerticalHeight: number;
   readonly postShotHorizontalHeight: number;
@@ -328,12 +329,14 @@ export class CameraController {
   private orbitPolar: number;
   private orbitAzimuth: number;
   private topDownHeight: number;
+  private topDownOrientation: PostShotOverheadOrientation = "horizontal-neg-z";
   private postShotVerticalHeight = POST_SHOT_VERTICAL_OVERHEAD_HEIGHT;
   private postShotHorizontalHeight = POST_SHOT_HORIZONTAL_OVERHEAD_HEIGHT;
   private postShotOrientation: PostShotOverheadOrientation = "vertical-pos-x";
 
   private followRiseActive = false;
   private railClearanceActive = false;
+  private lastEffectiveEyeHeight = CUE_LINE_DEFAULT_EYE_HEIGHT;
   private transition: ActiveCameraTransition | null = null;
 
   private readonly currentPosition = new THREE.Vector3(-2.6, 0.72, 0);
@@ -350,6 +353,7 @@ export class CameraController {
       CUE_LINE_MIN_EYE_HEIGHT,
       CUE_LINE_MAX_EYE_HEIGHT,
     );
+    this.lastEffectiveEyeHeight = this.eyeHeight;
     this.orbitDistance = clamp(
       options.initialOrbitDistance ?? ORBIT_DEFAULT_DISTANCE,
       ORBIT_MIN_DISTANCE,
@@ -375,6 +379,15 @@ export class CameraController {
   }
 
   public setMode(nextMode: CameraMode): void {
+    if (nextMode === "top-down" && this.mode !== "top-down") {
+      if (this.followRiseActive) {
+        this.topDownOrientation = this.postShotOrientation;
+      } else if (this.hasInitializedPose) {
+        const fx = this.currentTarget.x - this.currentPosition.x;
+        const fz = this.currentTarget.z - this.currentPosition.z;
+        this.topDownOrientation = resolvePostShotOverheadOrientation(fx, fz);
+      }
+    }
     const changed = this.mode !== nextMode || this.followRiseActive;
     this.mode = nextMode;
     // Manual camera switch immediately exits follow-rise and never pulls the user back
@@ -515,9 +528,23 @@ export class CameraController {
       this.setPostShotOverheadHeight(currentHeight * scale);
     } else if (this.mode === "top-down") {
       const scale = Math.exp(deltaY * 0.0009);
-      this.setTopDownHeight(this.topDownHeight * scale);
+      if (isVerticalOrientation(this.topDownOrientation)) {
+        this.postShotVerticalHeight = clamp(
+          this.postShotVerticalHeight * scale,
+          TOP_DOWN_MIN_HEIGHT,
+          TOP_DOWN_MAX_HEIGHT,
+        );
+      } else {
+        this.setTopDownHeight(this.topDownHeight * scale);
+      }
     } else if (this.mode === "cue-line") {
-      this.adjustEyeHeight(deltaY * 0.0005);
+      if (deltaY > 0 && this.eyeHeight < this.lastEffectiveEyeHeight) {
+        this.eyeHeight = Math.min(
+          CUE_LINE_MAX_EYE_HEIGHT,
+          this.lastEffectiveEyeHeight,
+        );
+      }
+      this.adjustEyeHeight(deltaY * 0.0008);
     } else {
       const scale = Math.exp(deltaY * 0.0012);
       this.setOrbitDistance(this.orbitDistance * scale);
@@ -585,56 +612,37 @@ export class CameraController {
     };
   }
 
-  private buildTopDownPose(table: TableDimensions): CameraPose {
-    return {
-      position: new THREE.Vector3(0, this.topDownHeight, TOP_DOWN_Z_EPSILON),
-      target: new THREE.Vector3(0, table.ballRadius, 0),
-      up: new THREE.Vector3(0, 1, 0),
-    };
-  }
-
-  private buildPostShotOverheadPose(table: TableDimensions): CameraPose {
+  private buildOverheadPose(
+    table: TableDimensions,
+    orientation: PostShotOverheadOrientation,
+    verticalHeight: number,
+    horizontalHeight: number,
+  ): CameraPose {
     const target = new THREE.Vector3(0, table.ballRadius, 0);
     const up = new THREE.Vector3(0, 1, 0);
-    switch (this.postShotOrientation) {
+    switch (orientation) {
       case "vertical-neg-x":
         return {
-          position: new THREE.Vector3(
-            TOP_DOWN_Z_EPSILON,
-            this.postShotVerticalHeight,
-            0,
-          ),
+          position: new THREE.Vector3(TOP_DOWN_Z_EPSILON, verticalHeight, 0),
           target,
           up,
         };
       case "horizontal-pos-z":
         return {
-          position: new THREE.Vector3(
-            0,
-            this.postShotHorizontalHeight,
-            -TOP_DOWN_Z_EPSILON,
-          ),
+          position: new THREE.Vector3(0, horizontalHeight, -TOP_DOWN_Z_EPSILON),
           target,
           up,
         };
       case "horizontal-neg-z":
         return {
-          position: new THREE.Vector3(
-            0,
-            this.postShotHorizontalHeight,
-            TOP_DOWN_Z_EPSILON,
-          ),
+          position: new THREE.Vector3(0, horizontalHeight, TOP_DOWN_Z_EPSILON),
           target,
           up,
         };
       case "vertical-pos-x":
       default:
         return {
-          position: new THREE.Vector3(
-            -TOP_DOWN_Z_EPSILON,
-            this.postShotVerticalHeight,
-            0,
-          ),
+          position: new THREE.Vector3(-TOP_DOWN_Z_EPSILON, verticalHeight, 0),
           target,
           up,
         };
@@ -652,7 +660,12 @@ export class CameraController {
 
     if (this.followRiseActive) {
       this.railClearanceActive = false;
-      return this.buildPostShotOverheadPose(table);
+      return this.buildOverheadPose(
+        table,
+        this.postShotOrientation,
+        this.postShotVerticalHeight,
+        this.postShotHorizontalHeight,
+      );
     }
 
     if (this.mode === "cue-line") {
@@ -667,6 +680,7 @@ export class CameraController {
         placingMinEye,
         table,
       );
+      this.lastEffectiveEyeHeight = solve.pose.position.y;
       this.railClearanceActive = solve.railClearanceActive;
       return solve.pose;
     }
@@ -693,7 +707,12 @@ export class CameraController {
     }
 
     // top-down
-    return this.buildTopDownPose(table);
+    return this.buildOverheadPose(
+      table,
+      this.topDownOrientation,
+      this.postShotVerticalHeight,
+      this.topDownHeight,
+    );
   }
 
   public isTransitioning(): boolean {
@@ -797,6 +816,7 @@ export class CameraController {
       orbitPolar: this.orbitPolar,
       orbitAzimuth: this.orbitAzimuth,
       topDownHeight: this.topDownHeight,
+      topDownOrientation: this.topDownOrientation,
       postShotOverheadHeight: isVerticalOrientation(this.postShotOrientation)
         ? this.postShotVerticalHeight
         : this.postShotHorizontalHeight,

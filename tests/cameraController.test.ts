@@ -70,9 +70,10 @@ describe("CameraController", () => {
     controller.setMode("top-down");
     const topPose = controller.snap(ctx);
     expect(controller.getMode()).toBe("top-down");
-    expect(topPose.position.x).toBeCloseTo(0, 6);
-    expect(topPose.position.z).toBeCloseTo(TOP_DOWN_Z_EPSILON, 6);
-    expect(topPose.position.y).toBeGreaterThanOrEqual(TOP_DOWN_MIN_HEIGHT);
+    expect(controller.getState().topDownOrientation).toBe("vertical-pos-x");
+    expect(topPose.position.x).toBeCloseTo(-TOP_DOWN_Z_EPSILON, 6);
+    expect(topPose.position.z).toBeCloseTo(0, 6);
+    expect(topPose.position.y).toBeCloseTo(POST_SHOT_VERTICAL_OVERHEAD_HEIGHT, 6);
   });
 
   it("clamps eye height, orbit distance/polar, and top-down height strictly within bounds", () => {
@@ -497,6 +498,98 @@ describe("CameraController", () => {
     wheelCtrl.handleWheel(120);
     expect(wheelCtrl.getState().postShotHorizontalHeight).toBeGreaterThan(horizBefore);
     expect(wheelCtrl.getState().postShotVerticalHeight).toBe(vertBefore);
+  });
+
+  it("auto-selects optimal top-down orientation from current view or follow-rise when switching to top-down", () => {
+    const cue = { x: TABLE.width * 0.5, y: TABLE.height * 0.5 };
+    const cam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 30);
+
+    // Direct initialMode: "top-down" keeps default horizontal-neg-z for backward compatibility
+    const directTop = new CameraController({ initialMode: "top-down" });
+    const directPose = directTop.snap({
+      cueBallCore: cue,
+      aimAngleRad: 0,
+      table: TABLE,
+      phase: "AIMING",
+    });
+    expect(directTop.getState().topDownOrientation).toBe("horizontal-neg-z");
+    expect(directPose.position.x).toBeCloseTo(0, 6);
+    expect(directPose.position.z).toBeCloseTo(TOP_DOWN_Z_EPSILON, 6);
+
+    // cue-line (aimAngle = 0 along +X) -> top-down resolves to vertical-pos-x (5.55m, screenUp +X)
+    const verticalCtrl = new CameraController({ initialMode: "cue-line" });
+    const ctxPosX = {
+      cueBallCore: cue,
+      aimAngleRad: 0,
+      table: TABLE,
+      phase: "AIMING" as const,
+    };
+    verticalCtrl.snap(ctxPosX);
+    verticalCtrl.setMode("top-down");
+    expect(verticalCtrl.getState().topDownOrientation).toBe("vertical-pos-x");
+    const verticalPose = verticalCtrl.snap(ctxPosX);
+    expect(verticalPose.position.x).toBeCloseTo(-TOP_DOWN_Z_EPSILON, 6);
+    expect(verticalPose.position.y).toBeCloseTo(POST_SHOT_VERTICAL_OVERHEAD_HEIGHT, 6);
+    expect(verticalPose.position.z).toBeCloseTo(0, 6);
+    verticalCtrl.applyToCamera(cam);
+    cam.updateMatrixWorld(true);
+    const vScreenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    expect(vScreenUp.x).toBeGreaterThan(0.999);
+    expect(Math.abs(vScreenUp.z)).toBeLessThan(1e-3);
+
+    // Wheel in vertical top-down scales vertical height independently from horizontal topDownHeight
+    const vHeightBefore = verticalCtrl.getState().postShotVerticalHeight;
+    const hHeightBefore = verticalCtrl.getState().topDownHeight;
+    verticalCtrl.handleWheel(-120);
+    expect(verticalCtrl.getState().postShotVerticalHeight).toBeLessThan(vHeightBefore);
+    expect(verticalCtrl.getState().topDownHeight).toBe(hHeightBefore);
+
+    // cue-line (aimAngle = PI/2 cross-table cut along +Z) -> top-down resolves to horizontal-pos-z (4.25m, screenUp +Z)
+    const horizontalCtrl = new CameraController({ initialMode: "cue-line" });
+    const ctxPosZ = {
+      cueBallCore: cue,
+      aimAngleRad: Math.PI * 0.5,
+      table: TABLE,
+      phase: "AIMING" as const,
+    };
+    horizontalCtrl.snap(ctxPosZ);
+    horizontalCtrl.setMode("top-down");
+    expect(horizontalCtrl.getState().topDownOrientation).toBe("horizontal-pos-z");
+    const horizontalPose = horizontalCtrl.snap(ctxPosZ);
+    expect(horizontalPose.position.x).toBeCloseTo(0, 6);
+    expect(horizontalPose.position.y).toBeCloseTo(POST_SHOT_HORIZONTAL_OVERHEAD_HEIGHT, 6);
+    expect(horizontalPose.position.z).toBeCloseTo(-TOP_DOWN_Z_EPSILON, 6);
+    horizontalCtrl.applyToCamera(cam);
+    cam.updateMatrixWorld(true);
+    const hScreenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    expect(hScreenUp.z).toBeGreaterThan(0.999);
+    expect(Math.abs(hScreenUp.x)).toBeLessThan(1e-3);
+
+    // Wheel in horizontal top-down scales topDownHeight independently from vertical height
+    const vHeightBefore2 = horizontalCtrl.getState().postShotVerticalHeight;
+    const hHeightBefore2 = horizontalCtrl.getState().topDownHeight;
+    horizontalCtrl.handleWheel(120);
+    expect(horizontalCtrl.getState().topDownHeight).toBeGreaterThan(hHeightBefore2);
+    expect(horizontalCtrl.getState().postShotVerticalHeight).toBe(vHeightBefore2);
+
+    // Switching to top-down while follow-rise is active inherits postShotOrientation
+    const inheritCtrl = new CameraController({
+      initialMode: "cue-line",
+      initialPostShotPolicy: "follow-rise",
+    });
+    const ctxNegX = {
+      cueBallCore: cue,
+      aimAngleRad: Math.PI,
+      table: TABLE,
+      phase: "AIMING" as const,
+    };
+    inheritCtrl.snap(ctxNegX);
+    inheritCtrl.notifyShotStarted(Math.PI);
+    expect(inheritCtrl.getState().followRiseActive).toBe(true);
+    expect(inheritCtrl.getState().postShotOrientation).toBe("vertical-neg-x");
+    inheritCtrl.setMode("top-down");
+    expect(inheritCtrl.getState().followRiseActive).toBe(false);
+    expect(inheritCtrl.getState().topDownOrientation).toBe("vertical-neg-x");
   });
 
   it("uses frame-rate-independent exponential damping (0.1s vs 10x0.01s < 1e-9)", () => {

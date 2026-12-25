@@ -13,7 +13,7 @@ import {
   CUE_MAX_PULLBACK_METERS,
   CUE_MAX_VISUAL_ELEVATION_RAD,
   CUE_TIP_RADIUS_METERS,
-  CUE_TIP_SURFACE_GAP_METERS,
+  computeTipSurfaceAnchorDist,
   cueRadiusAt,
 } from "./cueClearance";
 
@@ -736,11 +736,19 @@ export class CueRenderer {
       .addScaledVector(this.tmpUp, sinElev)
       .normalize();
 
+    const latWorld = pose.tipOffset.x * maxOffset;
+    const vertWorld = pose.tipOffset.y * maxOffset;
+    const tipAnchor = computeTipSurfaceAnchorDist(
+      this.table.ballRadius,
+      latWorld,
+      vertWorld,
+    );
+
     this.group.position
       .copy(this.tmpBall)
-      .addScaledVector(this.tmpFwd, -(this.table.ballRadius + CUE_TIP_SURFACE_GAP_METERS))
-      .addScaledVector(this.tmpRight, pose.tipOffset.x * maxOffset)
-      .addScaledVector(this.tmpUp, pose.tipOffset.y * maxOffset)
+      .addScaledVector(this.tmpFwd, -tipAnchor)
+      .addScaledVector(this.tmpRight, latWorld)
+      .addScaledVector(this.tmpUp, vertWorld)
       .addScaledVector(this.tmpCueAxis, state.axialOffsetMeters);
 
     this.tmpQuat.setFromUnitVectors(this.tmpUnitY, this.tmpCueAxis);

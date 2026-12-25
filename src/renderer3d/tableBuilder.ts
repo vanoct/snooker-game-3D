@@ -3,10 +3,41 @@ import { getTableSpots } from "../core/config";
 import { buildTableGeometry, type CushionSegment, type PocketJaw } from "../core/pockets";
 import type { PocketId, TableDimensions, TableSpots } from "../core/types";
 import { coreDirToWorld, coreToWorld } from "./coords";
+import {
+  DEFAULT_QUALITY_TIER,
+  getQualityProfile,
+  type QualityProfile,
+} from "./qualityProfile";
+import {
+  clampAniso,
+  createBrassTextureBundle,
+  createCarpetTextureBundle,
+  createClothAoLightMapTexture,
+  createClothTextureBundle,
+  createFlutedLegNormalTexture,
+  createLeatherNormalTexture,
+  createNameplateTextureBundle,
+  createPocketNetTextureBundle,
+  createTableFloorShadowTexture,
+  createWoodTextureBundle,
+  disposeBrassTextureBundle,
+  disposeCarpetTextureBundle,
+  disposeClothTextureBundle,
+  disposeNameplateTextureBundle,
+  disposePocketNetTextureBundle,
+  disposeWoodTextureBundle,
+  smoothstep01,
+  type BrassTextureBundle,
+  type CarpetTextureBundle,
+  type ClothTextureBundle,
+  type NameplateTextureBundle,
+  type PocketNetTextureBundle,
+  type WoodTextureBundle,
+} from "./tableTextures";
 
 export const CUSHION_NOSE_HEIGHT_RATIO = 1.38;
-export const JAW_ARC_SEGMENTS = 32;
-export const POCKET_ARC_SEGMENTS = 64;
+export const JAW_ARC_SEGMENTS = 48;
+export const POCKET_ARC_SEGMENTS = 96;
 export const POCKET_WELL_DEPTH_METERS = 0.16;
 
 export const RAIL_OUTER_MARGIN_METERS = 0.148;
@@ -24,22 +55,38 @@ const SLATE_THICKNESS_METERS = 0.025;
 const BRASS_DEPTH_METERS = 0.0018;
 const BRASS_BEVEL_THICKNESS_METERS = 0.0012;
 const BRASS_BEVEL_SIZE_METERS = 0.0014;
-const BRASS_BEVEL_SEGMENTS = 4;
+const BRASS_BEVEL_SEGMENTS = 8;
 const BRASS_EXTRA_OVER_VISUAL_METERS = 0.0065;
 const BRASS_LIP_THICKNESS_METERS = 0.0022;
 const BRASS_LIP_BOTTOM_Y_METERS = 0.016;
 const BRASS_LIP_TOP_Y_METERS = 0.0455;
 const CORNER_BRASS_WING_METERS = 0.058;
 const MIDDLE_BRASS_WING_METERS = 0.095;
-const CORNER_ROUND_SEGMENTS = 24;
+const CORNER_ROUND_SEGMENTS = 40;
 const LEATHER_ARC_SEGMENTS = 48;
 const LEATHER_WING_SEGMENTS = 8;
 const MARKING_Y_METERS = 0.0004;
 const MARKING_WIDTH_METERS = 0.0026;
 const SPOT_RADIUS_METERS = 0.004;
-const D_ZONE_SEGMENTS = 64;
+const D_ZONE_SEGMENTS = 128;
 const TABLE_FLOOR_Y_METERS = -0.82;
-const APRON_BOTTOM_Y_METERS = -0.115;
+const APRON_BOTTOM_Y_METERS = -0.142;
+
+const WOOD_BEVEL_SIZE = 0.0035;
+const WOOD_BEVEL_THICKNESS = 0.0035;
+const WOOD_BEVEL_SEGMENTS = 8;
+const BRASS_PLATE_TOP_Y_METERS =
+  CUSHION_TOP_HEIGHT_METERS + BRASS_DEPTH_METERS + BRASS_BEVEL_THICKNESS_METERS * 2;
+const EBONY_REVEAL_MARGIN_METERS = 0.14;
+const EBONY_REVEAL_CORNER_RADIUS_METERS = 0.092;
+const LOWER_MOLDING_UPPER_MARGIN_METERS = 0.151;
+const LOWER_MOLDING_UPPER_RADIUS_METERS = 0.103;
+const LOWER_MOLDING_LOWER_MARGIN_METERS = 0.147;
+const LOWER_MOLDING_LOWER_RADIUS_METERS = 0.099;
+const LEATHER_SHIELD_SEGMENTS = 24;
+const LEATHER_SHIELD_CORNER_SWEEP_RAD = (38 * Math.PI) / 180;
+const LEATHER_SHIELD_MIDDLE_HALF_WIDTH = 0.075;
+const CLOTH_AO_OVERLAY_Y_METERS = 0.00025;
 
 export interface CorePoint2D {
   readonly x: number;
@@ -130,6 +177,7 @@ export interface Table3DLayout {
 export interface BuiltTable3D {
   readonly group: THREE.Group;
   readonly layout: Table3DLayout;
+  applyQuality(profile: QualityProfile, maxRendererAnisotropy?: number): void;
   dispose(): void;
 }
 
@@ -228,11 +276,6 @@ const BRACKET_ANGLES_DEG: Readonly<Record<PocketId, readonly [number, number]>> 
   "top-middle": [180, 360],
   "bottom-middle": [0, 180],
 };
-
-function smoothstep01(t: number): number {
-  const c = Math.min(1, Math.max(0, t));
-  return c * c * (3 - 2 * c);
-}
 
 function sampleJawArc(
   jaw: PocketJaw,
@@ -848,22 +891,33 @@ function pushOrientedTriangle(
   b: THREE.Vector3,
   c: THREE.Vector3,
   desiredDir: THREE.Vector3,
+  uvs?: number[],
+  uvA?: readonly [number, number],
+  uvB?: readonly [number, number],
+  uvC?: readonly [number, number],
 ): void {
   const ab = new THREE.Vector3().subVectors(b, a);
   const ac = new THREE.Vector3().subVectors(c, a);
   const cross = new THREE.Vector3().crossVectors(ab, ac);
   let p1 = b;
   let p2 = c;
+  let uv1 = uvB;
+  let uv2 = uvC;
   if (cross.dot(desiredDir) < 0) {
     cross.negate();
     p1 = c;
     p2 = b;
+    uv1 = uvC;
+    uv2 = uvB;
   }
   const len = cross.length();
   const n = len > 1e-12 ? cross.multiplyScalar(1 / len) : desiredDir.clone().normalize();
 
   positions.push(a.x, a.y, a.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
   normals.push(n.x, n.y, n.z, n.x, n.y, n.z, n.x, n.y, n.z);
+  if (uvs && uvA && uv1 && uv2) {
+    uvs.push(uvA[0], uvA[1], uv1[0], uv1[1], uv2[0], uv2[1]);
+  }
 }
 
 function pushOrientedQuad(
@@ -874,9 +928,14 @@ function pushOrientedQuad(
   c: THREE.Vector3,
   d: THREE.Vector3,
   desiredDir: THREE.Vector3,
+  uvs?: number[],
+  uvA?: readonly [number, number],
+  uvB?: readonly [number, number],
+  uvC?: readonly [number, number],
+  uvD?: readonly [number, number],
 ): void {
-  pushOrientedTriangle(positions, normals, a, b, c, desiredDir);
-  pushOrientedTriangle(positions, normals, a, c, d, desiredDir);
+  pushOrientedTriangle(positions, normals, a, b, c, desiredDir, uvs, uvA, uvB, uvC);
+  pushOrientedTriangle(positions, normals, a, c, d, desiredDir, uvs, uvA, uvC, uvD);
 }
 
 function buildCushionGeometry(
@@ -887,6 +946,7 @@ function buildCushionGeometry(
   const n = spec.nosePolyline.length;
   const positions: number[] = [];
   const normals: number[] = [];
+  const uvs: number[] = [];
 
   const bottomPts: THREE.Vector3[] = [];
   const lowNosePts: THREE.Vector3[] = [];
@@ -894,12 +954,20 @@ function buildCushionGeometry(
   const backTopPts: THREE.Vector3[] = [];
   const backBottomPts: THREE.Vector3[] = [];
   const outDirs: THREE.Vector3[] = [];
+  const arcLengths: number[] = [];
 
   for (let i = 0; i < n; i++) {
     const p = spec.nosePolyline[i];
     const back = spec.backEdgeCore[i];
     const outWorld = coreDirToWorld(p.outX, p.outY, 0).normalize();
     outDirs.push(outWorld);
+
+    if (i === 0) {
+      arcLengths.push(0);
+    } else {
+      const prev = spec.nosePolyline[i - 1];
+      arcLengths.push(arcLengths[i - 1] + Math.hypot(p.x - prev.x, p.y - prev.y));
+    }
 
     bottomPts.push(
       coreToWorld(
@@ -915,12 +983,33 @@ function buildCushionGeometry(
     backBottomPts.push(coreToWorld(back.x, back.y, table, 0));
   }
 
+  // Long rails run along X (backAxis === "y"): (s, t) keeps wool nap aligned along X.
+  // Short rails run along Y (backAxis === "x"): (t, s) rotates UV 90 deg so nap stays along X.
+  const isLongRail = spec.backAxis === "y";
+  const mapCushionUv = (s: number, t: number): [number, number] =>
+    isLongRail ? [s, t] : [t, s];
+
   const backNormal = coreDirToWorld(-spec.segment.nx, -spec.segment.ny, 0).normalize();
   const topOutwardHint = coreDirToWorld(spec.segment.nx * 0.15, spec.segment.ny * 0.15, -1).normalize();
 
   for (let i = 0; i < n - 1; i++) {
     const avgOut = outDirs[i].clone().add(outDirs[i + 1]).normalize();
     const undercutHint = new THREE.Vector3(avgOut.x, -0.3, avgOut.z).normalize();
+
+    const s0 = arcLengths[i];
+    const s1 = arcLengths[i + 1];
+
+    const t0_0 = 0;
+    const t0_1 = t0_0 + bottomPts[i].distanceTo(lowNosePts[i]);
+    const t0_2 = t0_1 + lowNosePts[i].distanceTo(highNosePts[i]);
+    const t0_3 = t0_2 + highNosePts[i].distanceTo(backTopPts[i]);
+    const t0_4 = t0_3 + backTopPts[i].distanceTo(backBottomPts[i]);
+
+    const t1_0 = 0;
+    const t1_1 = t1_0 + bottomPts[i + 1].distanceTo(lowNosePts[i + 1]);
+    const t1_2 = t1_1 + lowNosePts[i + 1].distanceTo(highNosePts[i + 1]);
+    const t1_3 = t1_2 + highNosePts[i + 1].distanceTo(backTopPts[i + 1]);
+    const t1_4 = t1_3 + backTopPts[i + 1].distanceTo(backBottomPts[i + 1]);
 
     pushOrientedQuad(
       positions,
@@ -930,6 +1019,11 @@ function buildCushionGeometry(
       lowNosePts[i + 1],
       lowNosePts[i],
       undercutHint,
+      uvs,
+      mapCushionUv(s0, t0_0),
+      mapCushionUv(s1, t1_0),
+      mapCushionUv(s1, t1_1),
+      mapCushionUv(s0, t0_1),
     );
     pushOrientedQuad(
       positions,
@@ -939,6 +1033,11 @@ function buildCushionGeometry(
       highNosePts[i + 1],
       highNosePts[i],
       avgOut,
+      uvs,
+      mapCushionUv(s0, t0_1),
+      mapCushionUv(s1, t1_1),
+      mapCushionUv(s1, t1_2),
+      mapCushionUv(s0, t0_2),
     );
     pushOrientedQuad(
       positions,
@@ -948,6 +1047,11 @@ function buildCushionGeometry(
       backTopPts[i + 1],
       backTopPts[i],
       topOutwardHint,
+      uvs,
+      mapCushionUv(s0, t0_2),
+      mapCushionUv(s1, t1_2),
+      mapCushionUv(s1, t1_3),
+      mapCushionUv(s0, t0_3),
     );
     pushOrientedQuad(
       positions,
@@ -957,11 +1061,20 @@ function buildCushionGeometry(
       backTopPts[i + 1],
       backBottomPts[i + 1],
       backNormal,
+      uvs,
+      mapCushionUv(s0, t0_4),
+      mapCushionUv(s0, t0_3),
+      mapCushionUv(s1, t1_3),
+      mapCushionUv(s1, t1_4),
     );
   }
 
   const downDir = coreDirToWorld(0, 0, 1);
   for (let i = 0; i < n - 1; i++) {
+    const s0 = arcLengths[i];
+    const s1 = arcLengths[i + 1];
+    const w0 = bottomPts[i].distanceTo(backBottomPts[i]);
+    const w1 = bottomPts[i + 1].distanceTo(backBottomPts[i + 1]);
     pushOrientedQuad(
       positions,
       normals,
@@ -970,6 +1083,11 @@ function buildCushionGeometry(
       backBottomPts[i + 1],
       bottomPts[i + 1],
       downDir,
+      uvs,
+      mapCushionUv(s0, 0),
+      mapCushionUv(s0, w0),
+      mapCushionUv(s1, w1),
+      mapCushionUv(s1, 0),
     );
   }
 
@@ -981,8 +1099,24 @@ function buildCushionGeometry(
     backTopPts[0],
     backBottomPts[0],
   ];
+  const capOrigin0 = startCapPts[0];
+  const capUv = (origin: THREE.Vector3, pt: THREE.Vector3): [number, number] => [
+    Math.hypot(pt.x - origin.x, pt.z - origin.z),
+    pt.y - origin.y,
+  ];
   for (let k = 1; k < startCapPts.length - 1; k++) {
-    pushOrientedTriangle(positions, normals, startCapPts[0], startCapPts[k], startCapPts[k + 1], startCapDir);
+    pushOrientedTriangle(
+      positions,
+      normals,
+      startCapPts[0],
+      startCapPts[k],
+      startCapPts[k + 1],
+      startCapDir,
+      uvs,
+      capUv(capOrigin0, startCapPts[0]),
+      capUv(capOrigin0, startCapPts[k]),
+      capUv(capOrigin0, startCapPts[k + 1]),
+    );
   }
 
   const endCapDir = new THREE.Vector3().subVectors(highNosePts[n - 1], highNosePts[n - 2]).normalize();
@@ -993,13 +1127,26 @@ function buildCushionGeometry(
     backTopPts[n - 1],
     backBottomPts[n - 1],
   ];
+  const capOrigin1 = endCapPts[0];
   for (let k = 1; k < endCapPts.length - 1; k++) {
-    pushOrientedTriangle(positions, normals, endCapPts[0], endCapPts[k], endCapPts[k + 1], endCapDir);
+    pushOrientedTriangle(
+      positions,
+      normals,
+      endCapPts[0],
+      endCapPts[k],
+      endCapPts[k + 1],
+      endCapDir,
+      uvs,
+      capUv(capOrigin1, endCapPts[0]),
+      capUv(capOrigin1, endCapPts[k]),
+      capUv(capOrigin1, endCapPts[k + 1]),
+    );
   }
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
   geometry.computeBoundingSphere();
   return geometry;
 }
@@ -1024,55 +1171,82 @@ function buildArcSweepBetween(
 }
 
 /**
- * Builds the continuous inner-hole contour for the single-piece rounded mahogany top frame.
- * Follows the 4 cushion back lines and seamlessly detours around all 6 pocket wood cutout arcs.
+ * Expands the wood frame inner hole contour outward by `expand` meters so that
+ * ExtrudeGeometry beveling restores exact cushion back lines and pocket cutout radii.
  */
-function buildWoodFrameInnerHole(
+function buildBeveledWoodFrameInnerHole(
   layout: Table3DLayout,
+  expand: number,
 ): CorePoint2D[] {
-  const d = layout.cushionBackDepth;
-  const w = layout.table.width;
-  const h = layout.table.height;
-  const trim = new Map<PocketId, PocketTrimSpec>();
-  for (const t of layout.pocketTrimSpecs) {
-    trim.set(t.id, t);
-  }
-  const tl = trim.get("top-left")!;
-  const tm = trim.get("top-middle")!;
-  const tr = trim.get("top-right")!;
-  const br = trim.get("bottom-right")!;
-  const bm = trim.get("bottom-middle")!;
-  const bl = trim.get("bottom-left")!;
-
+  const table = layout.table;
+  const dExp = layout.cushionBackDepth + expand;
+  const cInset = table.cornerPocketInset;
   const pts: CorePoint2D[] = [];
-  const appendArc = (
-    spec: PocketTrimSpec,
+
+  const appendPocketArc = (
+    pocket: Pocket3DSpec,
     startPt: CorePoint2D,
     endPt: CorePoint2D,
     rearAngle: number,
+    rExp: number,
   ): void => {
-    const arc = buildArcSweepBetween(spec.center, spec.woodCutoutRadius, startPt, endPt, rearAngle, LEATHER_ARC_SEGMENTS);
+    const arc = buildArcSweepBetween(
+      { x: pocket.x, y: pocket.y },
+      rExp,
+      startPt,
+      endPt,
+      rearAngle,
+      LEATHER_ARC_SEGMENTS,
+    );
     for (const p of arc) {
       pts.push(p);
     }
   };
 
-  // Top rail (-d), left -> right
-  appendArc(tl, tl.woodIntersectB, tl.woodIntersectA, Math.PI * 1.25);
-  appendArc(tm, tm.woodIntersectA, tm.woodIntersectB, Math.PI * 1.5);
-  appendArc(tr, tr.woodIntersectA, tr.woodIntersectB, Math.PI * 1.75);
+  const pocketMap = new Map<PocketId, Pocket3DSpec>();
+  for (const p of layout.pockets) {
+    pocketMap.set(p.id, p);
+  }
 
-  // Right rail (w + d), top -> bottom
-  appendArc(br, br.woodIntersectB, br.woodIntersectA, Math.PI * 0.25);
+  const cornerEntries: readonly {
+    readonly id: PocketId;
+    readonly rearAngle: number;
+    readonly swapBA: boolean;
+  }[] = [
+    { id: "top-left", rearAngle: Math.PI * 1.25, swapBA: true },
+    { id: "top-middle", rearAngle: Math.PI * 1.5, swapBA: false },
+    { id: "top-right", rearAngle: Math.PI * 1.75, swapBA: false },
+    { id: "bottom-right", rearAngle: Math.PI * 0.25, swapBA: true },
+    { id: "bottom-middle", rearAngle: Math.PI * 0.5, swapBA: true },
+    { id: "bottom-left", rearAngle: Math.PI * 0.75, swapBA: false },
+  ];
 
-  // Bottom rail (h + d), right -> left
-  appendArc(bm, bm.woodIntersectB, bm.woodIntersectA, Math.PI * 0.5);
-  appendArc(bl, bl.woodIntersectA, bl.woodIntersectB, Math.PI * 0.75);
-
-  // Guard unused locals cleanly
-  void d;
-  void w;
-  void h;
+  for (const entry of cornerEntries) {
+    const pocket = pocketMap.get(entry.id)!;
+    const rExp = pocket.woodCutoutRadius + expand;
+    if (entry.id === "top-middle" || entry.id === "bottom-middle") {
+      const frame = getMiddleFrame(entry.id, table, layout.cushions, pocket);
+      const vBackExp = frame.vBackLine + expand;
+      const du = Math.sqrt(Math.max(0, rExp * rExp - vBackExp * vBackExp));
+      const intA = frame.localToCore(-du, vBackExp);
+      const intB = frame.localToCore(du, vBackExp);
+      if (entry.swapBA) {
+        appendPocketArc(pocket, intB, intA, entry.rearAngle, rExp);
+      } else {
+        appendPocketArc(pocket, intA, intB, entry.rearAngle, rExp);
+      }
+    } else {
+      const frame = getCornerFrame(entry.id, table, layout.cushions);
+      const delta = Math.sqrt(Math.max(0, rExp * rExp - (dExp - cInset) * (dExp - cInset)));
+      const intA = frame.localToCore(-cInset + delta, -dExp);
+      const intB = frame.localToCore(-dExp, -cInset + delta);
+      if (entry.swapBA) {
+        appendPocketArc(pocket, intB, intA, entry.rearAngle, rExp);
+      } else {
+        appendPocketArc(pocket, intA, intB, entry.rearAngle, rExp);
+      }
+    }
+  }
 
   return pts;
 }
@@ -1165,6 +1339,7 @@ function buildLeatherPocketLinerGeometry(
 
   const positions: number[] = [];
   const normals: number[] = [];
+  const uvs: number[] = [];
   const count = innerPts.length;
   const upHint = coreDirToWorld(0, 0, -1);
   const downHint = coreDirToWorld(0, 0, 1);
@@ -1173,8 +1348,20 @@ function buildLeatherPocketLinerGeometry(
   const inTop: THREE.Vector3[] = [];
   const outBot: THREE.Vector3[] = [];
   const outTop: THREE.Vector3[] = [];
+  const arcS: number[] = [];
 
   for (let i = 0; i < count; i++) {
+    if (i === 0) {
+      arcS.push(0);
+    } else {
+      arcS.push(
+        arcS[i - 1] +
+          Math.hypot(
+            innerPts[i].x - innerPts[i - 1].x,
+            innerPts[i].y - innerPts[i - 1].y,
+          ),
+      );
+    }
     inBot.push(coreToWorld(innerPts[i].x, innerPts[i].y, table, 0));
     inTop.push(coreToWorld(innerPts[i].x, innerPts[i].y, table, -innerTopYs[i]));
     outBot.push(coreToWorld(outerPts[i].x, outerPts[i].y, table, 0));
@@ -1206,14 +1393,74 @@ function buildLeatherPocketLinerGeometry(
       }
     }
 
+    const s0 = arcS[i];
+    const s1 = arcS[i + 1];
+    const hIn0 = innerTopYs[i];
+    const hIn1 = innerTopYs[i + 1];
+    const hOut = CUSHION_TOP_HEIGHT_METERS;
+    const w0 = inBot[i].distanceTo(outBot[i]);
+    const w1 = inBot[i + 1].distanceTo(outBot[i + 1]);
+
     // Inner pocket-facing wall
-    pushOrientedQuad(positions, normals, inBot[i], inBot[i + 1], inTop[i + 1], inTop[i], innerDir);
+    pushOrientedQuad(
+      positions,
+      normals,
+      inBot[i],
+      inBot[i + 1],
+      inTop[i + 1],
+      inTop[i],
+      innerDir,
+      uvs,
+      [s0, 0],
+      [s1, 0],
+      [s1, hIn1],
+      [s0, hIn0],
+    );
     // Outer wall against mahogany frame
-    pushOrientedQuad(positions, normals, outBot[i], outTop[i], outTop[i + 1], outBot[i + 1], outerDir);
+    pushOrientedQuad(
+      positions,
+      normals,
+      outBot[i],
+      outTop[i],
+      outTop[i + 1],
+      outBot[i + 1],
+      outerDir,
+      uvs,
+      [s0, 0],
+      [s0, hOut],
+      [s1, hOut],
+      [s1, 0],
+    );
     // Smoothly ramped top face
-    pushOrientedQuad(positions, normals, inTop[i], inTop[i + 1], outTop[i + 1], outTop[i], upHint);
+    pushOrientedQuad(
+      positions,
+      normals,
+      inTop[i],
+      inTop[i + 1],
+      outTop[i + 1],
+      outTop[i],
+      upHint,
+      uvs,
+      [s0, 0],
+      [s1, 0],
+      [s1, w1],
+      [s0, w0],
+    );
     // Bottom face resting on slate
-    pushOrientedQuad(positions, normals, inBot[i], outBot[i], outBot[i + 1], inBot[i + 1], downHint);
+    pushOrientedQuad(
+      positions,
+      normals,
+      inBot[i],
+      outBot[i],
+      outBot[i + 1],
+      inBot[i + 1],
+      downHint,
+      uvs,
+      [s0, 0],
+      [s0, w0],
+      [s1, w1],
+      [s1, 0],
+    );
   }
 
   // Watertight end caps flush with cushion jaw end sections (perpendicular to cap edge, pointing away from neighbor)
@@ -1235,10 +1482,25 @@ function buildLeatherPocketLinerGeometry(
     return capNormal;
   };
 
+  const wStart = inBot[0].distanceTo(outBot[0]);
   const capStartDir = computeCapOutwardDir(0, 1);
-  pushOrientedQuad(positions, normals, inBot[0], inTop[0], outTop[0], outBot[0], capStartDir);
+  pushOrientedQuad(
+    positions,
+    normals,
+    inBot[0],
+    inTop[0],
+    outTop[0],
+    outBot[0],
+    capStartDir,
+    uvs,
+    [0, 0],
+    [0, innerTopYs[0]],
+    [wStart, CUSHION_TOP_HEIGHT_METERS],
+    [wStart, 0],
+  );
 
   const last = count - 1;
+  const wEnd = inBot[last].distanceTo(outBot[last]);
   const capEndDir = computeCapOutwardDir(last, last - 1);
   pushOrientedQuad(
     positions,
@@ -1248,11 +1510,17 @@ function buildLeatherPocketLinerGeometry(
     outTop[last],
     inTop[last],
     capEndDir,
+    uvs,
+    [0, 0],
+    [wEnd, 0],
+    [wEnd, CUSHION_TOP_HEIGHT_METERS],
+    [0, innerTopYs[last]],
   );
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
   geometry.computeBoundingSphere();
   return geometry;
 }
@@ -1267,14 +1535,27 @@ function buildBrassOuterLipGeometry(
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
+  const uvs: number[] = [];
   const count = outerCorePts.length;
   const upDir = coreDirToWorld(0, 0, -1);
   const downDir = coreDirToWorld(0, 0, 1);
 
   const innerPts: CorePoint2D[] = [];
   const outerPts: CorePoint2D[] = [];
+  const arcS: number[] = [];
 
   for (let i = 0; i < count; i++) {
+    if (i === 0) {
+      arcS.push(0);
+    } else {
+      arcS.push(
+        arcS[i - 1] +
+          Math.hypot(
+            outerCorePts[i].x - outerCorePts[i - 1].x,
+            outerCorePts[i].y - outerCorePts[i - 1].y,
+          ),
+      );
+    }
     const prev = outerCorePts[Math.max(0, i - 1)];
     const next = outerCorePts[Math.min(count - 1, i + 1)];
     const tx = next.x - prev.x;
@@ -1297,6 +1578,7 @@ function buildBrassOuterLipGeometry(
     });
   }
 
+  const lipHeight = BRASS_LIP_TOP_Y_METERS - BRASS_LIP_BOTTOM_Y_METERS;
   for (let i = 0; i < count - 1; i++) {
     const iBot0 = coreToWorld(innerPts[i].x, innerPts[i].y, table, -BRASS_LIP_BOTTOM_Y_METERS);
     const iTop0 = coreToWorld(innerPts[i].x, innerPts[i].y, table, -BRASS_LIP_TOP_Y_METERS);
@@ -1308,15 +1590,70 @@ function buildBrassOuterLipGeometry(
     const oBot1 = coreToWorld(outerPts[i + 1].x, outerPts[i + 1].y, table, -BRASS_LIP_BOTTOM_Y_METERS);
     const oTop1 = coreToWorld(outerPts[i + 1].x, outerPts[i + 1].y, table, -BRASS_LIP_TOP_Y_METERS);
 
+    const s0 = arcS[i];
+    const s1 = arcS[i + 1];
+
     const outHint = coreDirToWorld(
       outerPts[i].x - innerPts[i].x,
       outerPts[i].y - innerPts[i].y,
       0,
     ).normalize();
-    pushOrientedQuad(positions, normals, oBot0, oBot1, oTop1, oTop0, outHint);
-    pushOrientedQuad(positions, normals, iBot0, iTop0, iTop1, iBot1, outHint.clone().negate());
-    pushOrientedQuad(positions, normals, iTop0, oTop0, oTop1, iTop1, upDir);
-    pushOrientedQuad(positions, normals, iBot0, iBot1, oBot1, oBot0, downDir);
+    pushOrientedQuad(
+      positions,
+      normals,
+      oBot0,
+      oBot1,
+      oTop1,
+      oTop0,
+      outHint,
+      uvs,
+      [s0, 0],
+      [s1, 0],
+      [s1, lipHeight],
+      [s0, lipHeight],
+    );
+    pushOrientedQuad(
+      positions,
+      normals,
+      iBot0,
+      iTop0,
+      iTop1,
+      iBot1,
+      outHint.clone().negate(),
+      uvs,
+      [s0, 0],
+      [s0, lipHeight],
+      [s1, lipHeight],
+      [s1, 0],
+    );
+    pushOrientedQuad(
+      positions,
+      normals,
+      iTop0,
+      oTop0,
+      oTop1,
+      iTop1,
+      upDir,
+      uvs,
+      [s0, 0],
+      [s0, BRASS_LIP_THICKNESS_METERS],
+      [s1, BRASS_LIP_THICKNESS_METERS],
+      [s1, 0],
+    );
+    pushOrientedQuad(
+      positions,
+      normals,
+      iBot0,
+      iBot1,
+      oBot1,
+      oBot0,
+      downDir,
+      uvs,
+      [s0, 0],
+      [s1, 0],
+      [s1, BRASS_LIP_THICKNESS_METERS],
+      [s0, BRASS_LIP_THICKNESS_METERS],
+    );
   }
 
   // Cap both ends of the skirt
@@ -1333,6 +1670,11 @@ function buildBrassOuterLipGeometry(
     coreToWorld(outerPts[0].x, outerPts[0].y, table, -BRASS_LIP_TOP_Y_METERS),
     coreToWorld(innerPts[0].x, innerPts[0].y, table, -BRASS_LIP_TOP_Y_METERS),
     sDir,
+    uvs,
+    [0, 0],
+    [BRASS_LIP_THICKNESS_METERS, 0],
+    [BRASS_LIP_THICKNESS_METERS, lipHeight],
+    [0, lipHeight],
   );
   const last = count - 1;
   const eDir = coreDirToWorld(
@@ -1348,11 +1690,17 @@ function buildBrassOuterLipGeometry(
     coreToWorld(outerPts[last].x, outerPts[last].y, table, -BRASS_LIP_TOP_Y_METERS),
     coreToWorld(outerPts[last].x, outerPts[last].y, table, -BRASS_LIP_BOTTOM_Y_METERS),
     eDir,
+    uvs,
+    [0, 0],
+    [0, lipHeight],
+    [BRASS_LIP_THICKNESS_METERS, lipHeight],
+    [BRASS_LIP_THICKNESS_METERS, 0],
   );
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
   geometry.computeBoundingSphere();
   return geometry;
 }
@@ -1422,48 +1770,548 @@ function buildRectMeshCore(
   return mesh;
 }
 
+// ===== Tournament hardware & architectural detail geometry builders =====
+
+/**
+ * Shared beveled diamond mother-of-pearl aiming sight (22mm x 11mm, thickness 1.0mm).
+ * Oriented in XZ plane with Y in [-0.0002, +0.0008].
+ */
+function buildPearlSightGeometry(): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0.011, 0);
+  shape.lineTo(0, 0.0055);
+  shape.lineTo(-0.011, 0);
+  shape.lineTo(0, -0.0055);
+  shape.closePath();
+
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.0006,
+    bevelEnabled: true,
+    bevelThickness: 0.0002,
+    bevelSize: 0.0002,
+    bevelSegments: 2,
+  });
+  geometry.rotateX(-Math.PI * 0.5);
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Shared domed brushed brass side rail bolt button (revolved around +Y).
+ */
+function buildBrassBoltButtonGeometry(): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.0072, -0.0012),
+    new THREE.Vector2(0.0076, 0.0),
+    new THREE.Vector2(0.0072, 0.0014),
+    new THREE.Vector2(0.0056, 0.0028),
+    new THREE.Vector2(0.0032, 0.0038),
+    new THREE.Vector2(0.0, 0.0042),
+  ];
+  const geometry = new THREE.LatheGeometry(pts, 20);
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Shared countersunk domed brass rivet head (peak at local Y = +0.0008 -> world Y = 0.0490m).
+ */
+function buildBrassRivetGeometry(): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.0044, -0.0006),
+    new THREE.Vector2(0.0046, 0.0),
+    new THREE.Vector2(0.0041, 0.0003),
+    new THREE.Vector2(0.0031, 0.00058),
+    new THREE.Vector2(0.0017, 0.00074),
+    new THREE.Vector2(0.0, 0.0008),
+  ];
+  const geometry = new THREE.LatheGeometry(pts, 16);
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Builds a shield-shaped grained saddle-leather apron wrapping +-38 deg around a corner pocket outer arc.
+ */
+function buildCornerLeatherShieldGeometry(
+  id: PocketId,
+  table: TableDimensions,
+  cushions: readonly Cushion3DSpec[],
+): THREE.BufferGeometry {
+  const frame = getCornerFrame(id, table, cushions);
+  const arcCenterLocal = -RAIL_OUTER_MARGIN_METERS + RAIL_CORNER_RADIUS_METERS;
+  const centerAngle = -Math.PI * 0.75;
+  const rIn = APRON_CORNER_RADIUS_METERS - 0.001;
+  const rOut = RAIL_CORNER_RADIUS_METERS + 0.0055;
+  const yTop = 0.018;
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const upDir = coreDirToWorld(0, 0, -1);
+  const downDir = coreDirToWorld(0, 0, 1);
+
+  const inTop: THREE.Vector3[] = [];
+  const inBot: THREE.Vector3[] = [];
+  const outTop: THREE.Vector3[] = [];
+  const outBot: THREE.Vector3[] = [];
+  const outDirs: THREE.Vector3[] = [];
+  const arcS: number[] = [];
+
+  for (let i = 0; i <= LEATHER_SHIELD_SEGMENTS; i++) {
+    const t = (i / LEATHER_SHIELD_SEGMENTS) * 2 - 1;
+    const angle = centerAngle + t * LEATHER_SHIELD_CORNER_SWEEP_RAD;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const yBot = -0.13 + 0.042 * t * t;
+
+    const pIn = frame.localToCore(arcCenterLocal + rIn * cosA, arcCenterLocal + rIn * sinA);
+    const pOut = frame.localToCore(arcCenterLocal + rOut * cosA, arcCenterLocal + rOut * sinA);
+
+    inTop.push(coreToWorld(pIn.x, pIn.y, table, -yTop));
+    inBot.push(coreToWorld(pIn.x, pIn.y, table, -yBot));
+    outTop.push(coreToWorld(pOut.x, pOut.y, table, -yTop));
+    outBot.push(coreToWorld(pOut.x, pOut.y, table, -yBot));
+    outDirs.push(
+      new THREE.Vector3(
+        outTop[i].x - inTop[i].x,
+        0,
+        outTop[i].z - inTop[i].z,
+      ).normalize(),
+    );
+    arcS.push(
+      i === 0 ? 0 : arcS[i - 1] + outTop[i].distanceTo(outTop[i - 1]),
+    );
+  }
+
+  for (let i = 0; i < LEATHER_SHIELD_SEGMENTS; i++) {
+    const avgOut = outDirs[i].clone().add(outDirs[i + 1]).normalize();
+    const s0 = arcS[i];
+    const s1 = arcS[i + 1];
+    const h0 = inTop[i].y - inBot[i].y;
+    const h1 = inTop[i + 1].y - inBot[i + 1].y;
+    const thick = rOut - rIn;
+
+    pushOrientedQuad(positions, normals, outBot[i], outBot[i + 1], outTop[i + 1], outTop[i], avgOut, uvs, [s0, 0], [s1, 0], [s1, h1], [s0, h0]);
+    pushOrientedQuad(positions, normals, inBot[i], inTop[i], inTop[i + 1], inBot[i + 1], avgOut.clone().negate(), uvs, [s0, 0], [s0, h0], [s1, h1], [s1, 0]);
+    pushOrientedQuad(positions, normals, inTop[i], outTop[i], outTop[i + 1], inTop[i + 1], upDir, uvs, [s0, 0], [s0, thick], [s1, thick], [s1, 0]);
+    pushOrientedQuad(positions, normals, inBot[i], inBot[i + 1], outBot[i + 1], outBot[i], downDir, uvs, [s0, 0], [s1, 0], [s1, thick], [s0, thick]);
+  }
+
+  const startDir = new THREE.Vector3().subVectors(outTop[0], outTop[1]).normalize();
+  pushOrientedQuad(positions, normals, inBot[0], outBot[0], outTop[0], inTop[0], startDir, uvs, [0, 0], [rOut - rIn, 0], [rOut - rIn, 0.08], [0, 0.08]);
+  const last = LEATHER_SHIELD_SEGMENTS;
+  const endDir = new THREE.Vector3().subVectors(outTop[last], outTop[last - 1]).normalize();
+  pushOrientedQuad(positions, normals, inBot[last], inTop[last], outTop[last], outBot[last], endDir, uvs, [0, 0], [0, 0.08], [rOut - rIn, 0.08], [rOut - rIn, 0]);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Builds an arched grained saddle-leather apron over a middle pocket outer rail (Y = +0.018..-0.052).
+ */
+function buildMiddleLeatherShieldGeometry(
+  id: "top-middle" | "bottom-middle",
+  table: TableDimensions,
+  cushions: readonly Cushion3DSpec[],
+  pocket: Pocket3DSpec,
+): THREE.BufferGeometry {
+  const frame = getMiddleFrame(id, table, cushions, pocket);
+  const vIn = frame.vOuterRail - 0.005;
+  const vOut = frame.vOuterRail + 0.0055;
+  const yTop = 0.018;
+  const thick = vOut - vIn;
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const upDir = coreDirToWorld(0, 0, -1);
+  const downDir = coreDirToWorld(0, 0, 1);
+
+  const inTop: THREE.Vector3[] = [];
+  const inBot: THREE.Vector3[] = [];
+  const outTop: THREE.Vector3[] = [];
+  const outBot: THREE.Vector3[] = [];
+  const arcS: number[] = [];
+
+  for (let i = 0; i <= LEATHER_SHIELD_SEGMENTS; i++) {
+    const t = (i / LEATHER_SHIELD_SEGMENTS) * 2 - 1;
+    const u = t * LEATHER_SHIELD_MIDDLE_HALF_WIDTH;
+    const yBot = -0.052 + 0.022 * t * t;
+    const pIn = frame.localToCore(u, vIn);
+    const pOut = frame.localToCore(u, vOut);
+    inTop.push(coreToWorld(pIn.x, pIn.y, table, -yTop));
+    inBot.push(coreToWorld(pIn.x, pIn.y, table, -yBot));
+    outTop.push(coreToWorld(pOut.x, pOut.y, table, -yTop));
+    outBot.push(coreToWorld(pOut.x, pOut.y, table, -yBot));
+    arcS.push(u + LEATHER_SHIELD_MIDDLE_HALF_WIDTH);
+  }
+
+  const outDir = new THREE.Vector3(
+    outTop[0].x - inTop[0].x,
+    0,
+    outTop[0].z - inTop[0].z,
+  ).normalize();
+
+  for (let i = 0; i < LEATHER_SHIELD_SEGMENTS; i++) {
+    const s0 = arcS[i];
+    const s1 = arcS[i + 1];
+    const h0 = inTop[i].y - inBot[i].y;
+    const h1 = inTop[i + 1].y - inBot[i + 1].y;
+    pushOrientedQuad(positions, normals, outBot[i], outBot[i + 1], outTop[i + 1], outTop[i], outDir, uvs, [s0, 0], [s1, 0], [s1, h1], [s0, h0]);
+    pushOrientedQuad(positions, normals, inBot[i], inTop[i], inTop[i + 1], inBot[i + 1], outDir.clone().negate(), uvs, [s0, 0], [s0, h0], [s1, h1], [s1, 0]);
+    pushOrientedQuad(positions, normals, inTop[i], outTop[i], outTop[i + 1], inTop[i + 1], upDir, uvs, [s0, 0], [s0, thick], [s1, thick], [s1, 0]);
+    pushOrientedQuad(positions, normals, inBot[i], inBot[i + 1], outBot[i + 1], outBot[i], downDir, uvs, [s0, 0], [s1, 0], [s1, thick], [s0, thick]);
+  }
+
+  const startDir = new THREE.Vector3().subVectors(outTop[0], outTop[1]).normalize();
+  pushOrientedQuad(positions, normals, inBot[0], outBot[0], outTop[0], inTop[0], startDir, uvs, [0, 0], [thick, 0], [thick, 0.05], [0, 0.05]);
+  const last = LEATHER_SHIELD_SEGMENTS;
+  const endDir = new THREE.Vector3().subVectors(outTop[last], outTop[last - 1]).normalize();
+  pushOrientedQuad(positions, normals, inBot[last], inTop[last], outTop[last], outBot[last], endDir, uvs, [0, 0], [0, 0.05], [thick, 0.05], [thick, 0]);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Shared braided cotton cord pocket net hanging from Y = -0.148 down to -0.270.
+ */
+function buildPocketNetGeometry(): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.016, -0.27),
+    new THREE.Vector2(0.036, -0.262),
+    new THREE.Vector2(0.047, -0.242),
+    new THREE.Vector2(0.052, -0.215),
+    new THREE.Vector2(0.051, -0.184),
+    new THREE.Vector2(0.048, -0.148),
+  ];
+  const geometry = new THREE.LatheGeometry(pts, 28);
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Shared U-shaped brass pocket drop rail bracket cradling the hanging net.
+ */
+function buildPocketDropRailGeometry(): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.049, -0.148, 0),
+    new THREE.Vector3(-0.056, -0.215, 0),
+    new THREE.Vector3(-0.046, -0.274, 0),
+    new THREE.Vector3(0, -0.286, 0),
+    new THREE.Vector3(0.046, -0.274, 0),
+    new THREE.Vector3(0.056, -0.215, 0),
+    new THREE.Vector3(0.049, -0.148, 0),
+  ]);
+  const geometry = new THREE.TubeGeometry(curve, 24, 0.0042, 8, false);
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Exactly 4 shared geometries for all 8 classical turned carved snooker table legs.
+ */
+function buildTurnedLegGeometries(): {
+  readonly capitalGeo: THREE.BoxGeometry;
+  readonly shaftGeo: THREE.LatheGeometry;
+  readonly footGeo: THREE.LatheGeometry;
+  readonly padGeo: THREE.CylinderGeometry;
+} {
+  // Square capital block spanning Y = -0.250 .. -0.142
+  const capitalGeo = new THREE.BoxGeometry(0.142, 0.108, 0.142);
+
+  // 48-segment classical urn/baluster lathe shaft spanning Y = -0.768 .. -0.248
+  const shaftProfile: THREE.Vector2[] = [
+    new THREE.Vector2(0.044, -0.768),
+    new THREE.Vector2(0.051, -0.758),
+    new THREE.Vector2(0.056, -0.742),
+    new THREE.Vector2(0.052, -0.728),
+    new THREE.Vector2(0.046, -0.712),
+    new THREE.Vector2(0.050, -0.692),
+    new THREE.Vector2(0.054, -0.674),
+    new THREE.Vector2(0.059, -0.620),
+    new THREE.Vector2(0.064, -0.560),
+    new THREE.Vector2(0.068, -0.495),
+    new THREE.Vector2(0.070, -0.435),
+    new THREE.Vector2(0.068, -0.394),
+    new THREE.Vector2(0.076, -0.376),
+    new THREE.Vector2(0.078, -0.362),
+    new THREE.Vector2(0.072, -0.346),
+    new THREE.Vector2(0.059, -0.330),
+    new THREE.Vector2(0.061, -0.312),
+    new THREE.Vector2(0.072, -0.296),
+    new THREE.Vector2(0.074, -0.280),
+    new THREE.Vector2(0.069, -0.264),
+    new THREE.Vector2(0.068, -0.248),
+  ];
+  const shaftGeo = new THREE.LatheGeometry(shaftProfile, 48);
+  shaftGeo.computeVertexNormals();
+
+  // 36-segment adjustable brass foot cup spanning Y = -0.808 .. -0.764
+  const footProfile: THREE.Vector2[] = [
+    new THREE.Vector2(0.064, -0.808),
+    new THREE.Vector2(0.065, -0.800),
+    new THREE.Vector2(0.058, -0.790),
+    new THREE.Vector2(0.052, -0.782),
+    new THREE.Vector2(0.056, -0.774),
+    new THREE.Vector2(0.052, -0.768),
+    new THREE.Vector2(0.050, -0.764),
+  ];
+  const footGeo = new THREE.LatheGeometry(footProfile, 36);
+  footGeo.computeVertexNormals();
+
+  // Rubber leveling floor pad spanning Y = -0.820 .. -0.808
+  const padGeo = new THREE.CylinderGeometry(0.062, 0.065, 0.012, 36);
+
+  return { capitalGeo, shaftGeo, footGeo, padGeo };
+}
+
+/**
+ * Cloth AO / light pool overlay geometry matching slate with 6 exact 64-seg pocket holes
+ * and UVs normalized to [0..1] across the playing surface [0, width] x [0, height].
+ */
+function buildClothAoOverlayGeometry(
+  layout: Table3DLayout,
+  slateBounds: RoundedRectBounds,
+  table: TableDimensions,
+): THREE.ShapeGeometry {
+  const shape = corePolylineToShape(sampleRoundedRectCore(slateBounds), table);
+  for (const pocket of layout.pockets) {
+    const holePts = sampleArcCore(
+      pocket.x,
+      pocket.y,
+      pocket.visualRadius,
+      0,
+      Math.PI * 2,
+      POCKET_ARC_SEGMENTS,
+    );
+    shape.holes.push(corePolylineToPath(holePts, table));
+  }
+  const geometry = new THREE.ShapeGeometry(shape, POCKET_ARC_SEGMENTS);
+  const pos = geometry.attributes.position as THREE.BufferAttribute;
+  const uvs = new Float32Array(pos.count * 2);
+  const halfW = table.width * 0.5;
+  const halfH = table.height * 0.5;
+  for (let i = 0; i < pos.count; i++) {
+    const sx = pos.getX(i);
+    const sy = pos.getY(i);
+    uvs[i * 2] = (sx + halfW) / table.width;
+    uvs[i * 2 + 1] = (sy + halfH) / table.height;
+  }
+  geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
 /**
  * Builds the full 12ft WPBSA snooker table 3D mesh group matching src/core geometry 1:1.
  */
-export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
+export function buildSnookerTable(
+  table: TableDimensions,
+  initialQuality?: QualityProfile,
+  maxRendererAnisotropy = 16,
+): BuiltTable3D {
   const layout = buildTable3DLayout(table);
   const group = new THREE.Group();
   group.name = "snooker-table";
 
-  const clothMaterial = new THREE.MeshStandardMaterial({
-    color: 0x0f5c35,
-    roughness: 0.9,
+  const initialProfile = initialQuality ?? getQualityProfile(DEFAULT_QUALITY_TIER);
+  let activeMaxAniso = Math.max(1, maxRendererAnisotropy);
+  const initialAniso = clampAniso(initialProfile.maxAnisotropy, activeMaxAniso);
+  const detailNormalsEnabled = initialProfile.enableClothNormalMap;
+  const detailRoughnessEnabled = initialProfile.enableClothRoughnessMap;
+
+  const legXs = [0.24, table.width * 0.35, table.width * 0.65, table.width - 0.24];
+  const legYs = [0.14, table.height - 0.14];
+
+  let clothBundle: ClothTextureBundle | null = createClothTextureBundle(
+    initialProfile.clothTextureSize,
+    detailNormalsEnabled,
+    detailRoughnessEnabled,
+    initialAniso,
+  );
+  const woodBundle: WoodTextureBundle | null = createWoodTextureBundle(initialAniso);
+  const brassBundle: BrassTextureBundle | null = createBrassTextureBundle(initialAniso);
+  const leatherNormalMap: THREE.CanvasTexture | null = createLeatherNormalTexture(initialAniso);
+  const nameplateBundle: NameplateTextureBundle | null =
+    createNameplateTextureBundle(initialAniso);
+  const pocketNetBundle: PocketNetTextureBundle | null =
+    createPocketNetTextureBundle(initialAniso);
+  const flutedLegNormalMap: THREE.CanvasTexture | null =
+    createFlutedLegNormalTexture(initialAniso);
+  const clothAoLightMap: THREE.CanvasTexture | null = createClothAoLightMapTexture(
+    table,
+    layout,
+    initialAniso,
+  );
+  const carpetBundle: CarpetTextureBundle | null = createCarpetTextureBundle(initialAniso);
+  const tableFloorShadowMap: THREE.CanvasTexture | null = createTableFloorShadowTexture(
+    table,
+    legXs,
+    legYs,
+    initialAniso,
+  );
+
+  // ===== Materials =====
+
+  const clothMaterial = new THREE.MeshPhysicalMaterial({
+    color: clothBundle ? 0xf4fff8 : 0x0e6034,
+    map: clothBundle?.colorMap ?? null,
+    normalMap: clothBundle?.normalMap ?? null,
+    normalScale: new THREE.Vector2(0.36, 0.36),
+    roughnessMap: clothBundle?.roughnessMap ?? null,
+    roughness: clothBundle?.roughnessMap ? 1.0 : 0.96,
     metalness: 0.0,
+    sheen: 0.18,
+    sheenRoughness: 0.88,
+    sheenColor: new THREE.Color(0x1f7a4a),
+    envMapIntensity: 0.08 * initialProfile.envMapIntensity,
   });
 
-  const cushionClothMaterial = new THREE.MeshStandardMaterial({
-    color: 0x136a3d,
-    roughness: 0.86,
+  const cushionClothMaterial = new THREE.MeshPhysicalMaterial({
+    color: clothBundle ? 0xf7fff9 : 0x106a3a,
+    map: clothBundle?.colorMap ?? null,
+    normalMap: clothBundle?.normalMap ?? null,
+    normalScale: new THREE.Vector2(0.32, 0.32),
+    roughnessMap: clothBundle?.roughnessMap ?? null,
+    roughness: clothBundle?.roughnessMap ? 0.98 : 0.94,
     metalness: 0.0,
+    sheen: 0.16,
+    sheenRoughness: 0.88,
+    sheenColor: new THREE.Color(0x248550),
+    envMapIntensity: 0.10 * initialProfile.envMapIntensity,
   });
 
-  const mahoganyMaterial = new THREE.MeshStandardMaterial({
-    color: 0x4b2416,
-    roughness: 0.34,
-    metalness: 0.05,
+  const useWoodNormal = detailNormalsEnabled ? (woodBundle?.normalMap ?? null) : null;
+  const useWoodRough = detailRoughnessEnabled ? (woodBundle?.roughnessMap ?? null) : null;
+
+  const mahoganyMaterial = new THREE.MeshPhysicalMaterial({
+    color: woodBundle ? 0xffffff : 0x5c2214,
+    map: woodBundle?.colorMap ?? null,
+    normalMap: useWoodNormal,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: useWoodRough,
+    roughness: useWoodRough ? 1.0 : 0.3,
+    metalness: 0.04,
+    clearcoat: 0.58,
+    clearcoatRoughness: 0.2,
+    envMapIntensity: 0.85 * initialProfile.envMapIntensity,
   });
 
   const apronMaterial = new THREE.MeshStandardMaterial({
-    color: 0x35180e,
-    roughness: 0.42,
+    color: woodBundle ? 0xc2a294 : 0x3b180e,
+    map: woodBundle?.colorMap ?? null,
+    normalMap: useWoodNormal,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    roughnessMap: useWoodRough,
+    roughness: useWoodRough ? 1.0 : 0.42,
     metalness: 0.04,
+    envMapIntensity: 0.65 * initialProfile.envMapIntensity,
   });
+
+  const legWoodMaterial = new THREE.MeshPhysicalMaterial({
+    color: woodBundle ? 0xefe0d6 : 0x4f1e12,
+    map: woodBundle?.colorMap ?? null,
+    normalMap: detailNormalsEnabled ? flutedLegNormalMap : null,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: useWoodRough,
+    roughness: useWoodRough ? 1.0 : 0.32,
+    metalness: 0.04,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.24,
+    envMapIntensity: 0.8 * initialProfile.envMapIntensity,
+  });
+
+  const ebonyMaterial = new THREE.MeshStandardMaterial({
+    color: 0x15100d,
+    roughness: 0.38,
+    metalness: 0.05,
+    envMapIntensity: 0.55 * initialProfile.envMapIntensity,
+  });
+
+  const pearlMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xf0ede6,
+    roughness: 0.18,
+    metalness: 0.12,
+    iridescence: 0.65,
+    iridescenceIOR: 1.38,
+    clearcoat: 0.8,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.15 * initialProfile.envMapIntensity,
+  });
+
+  const useBrassNormal = detailNormalsEnabled ? (brassBundle?.normalMap ?? null) : null;
+  const useBrassRough = detailRoughnessEnabled ? (brassBundle?.roughnessMap ?? null) : null;
 
   const brassMaterial = new THREE.MeshStandardMaterial({
     color: 0xc8a24b,
-    roughness: 0.24,
-    metalness: 0.88,
+    normalMap: useBrassNormal,
+    normalScale: new THREE.Vector2(0.28, 0.28),
+    roughnessMap: useBrassRough,
+    roughness: useBrassRough ? 1.0 : 0.24,
+    metalness: 0.9,
+    envMapIntensity: 1.35 * initialProfile.envMapIntensity,
+  });
+
+  const nameplateMaterial = new THREE.MeshStandardMaterial({
+    color: nameplateBundle ? 0xffffff : 0xc8a24b,
+    map: nameplateBundle?.colorMap ?? null,
+    normalMap: detailNormalsEnabled ? (nameplateBundle?.normalMap ?? null) : null,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughness: 0.32,
+    metalness: 0.78,
+    envMapIntensity: 1.25 * initialProfile.envMapIntensity,
   });
 
   const leatherMaterial = new THREE.MeshStandardMaterial({
     color: 0x16110f,
-    roughness: 0.78,
+    normalMap: detailNormalsEnabled ? leatherNormalMap : null,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.76,
     metalness: 0.03,
+    envMapIntensity: 0.55 * initialProfile.envMapIntensity,
+  });
+
+  const shieldLeatherMaterial = new THREE.MeshStandardMaterial({
+    color: 0x3b2013,
+    normalMap: detailNormalsEnabled ? leatherNormalMap : null,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughness: 0.68,
+    metalness: 0.04,
+    envMapIntensity: 0.62 * initialProfile.envMapIntensity,
+  });
+
+  const pocketNetMaterial = new THREE.MeshStandardMaterial({
+    color: pocketNetBundle ? 0xffffff : 0xdcd1bc,
+    map: pocketNetBundle?.colorMap ?? null,
+    alphaMap: pocketNetBundle?.alphaMap ?? null,
+    alphaTest: 0.38,
+    alphaToCoverage: true,
+    transparent: false,
+    side: THREE.DoubleSide,
+    roughness: 0.92,
+    metalness: 0.0,
+    envMapIntensity: 0.45 * initialProfile.envMapIntensity,
+  });
+
+  const rubberMaterial = new THREE.MeshStandardMaterial({
+    color: 0x111213,
+    roughness: 0.94,
+    metalness: 0.0,
   });
 
   const wellMaterial = new THREE.MeshStandardMaterial({
@@ -1485,19 +2333,61 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     metalness: 0.0,
     transparent: true,
     opacity: 0.78,
+    depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
 
-  // 1. Concentric rounded slate & playing cloth with 6 true 64-seg pocket cutouts (top at Y = 0)
+  const clothAoMaterial = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    map: clothAoLightMap,
+    blending: THREE.NormalBlending,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+  });
+
+  const carpetMaterial = new THREE.MeshStandardMaterial({
+    color: carpetBundle ? 0xffffff : 0x111d18,
+    map: carpetBundle?.colorMap ?? null,
+    normalMap: detailNormalsEnabled ? (carpetBundle?.normalMap ?? null) : null,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    alphaMap: carpetBundle?.alphaMap ?? null,
+    roughness: 0.96,
+    metalness: 0.0,
+    transparent: true,
+    depthWrite: false,
+    envMapIntensity: 0.25 * initialProfile.envMapIntensity,
+  });
+
+  const floorShadowMaterial = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    map: tableFloorShadowMap,
+    transparent: true,
+    depthWrite: false,
+    opacity: initialProfile.shadowsEnabled
+      ? initialProfile.tier === "high"
+        ? 0.72
+        : 0.78
+      : 1.0,
+  });
+
+  // ===== 1. Concentric rounded slate & playing cloth with 6 true 64-seg pocket cutouts (top at Y = 0) =====
   const slateBounds: RoundedRectBounds = {
     ...layout.slateBounds,
     cornerRadius: SLATE_CORNER_RADIUS_METERS,
   };
   const slateShape = corePolylineToShape(sampleRoundedRectCore(slateBounds), table);
   for (const pocket of layout.pockets) {
-    const holePts = sampleArcCore(pocket.x, pocket.y, pocket.visualRadius, 0, Math.PI * 2, POCKET_ARC_SEGMENTS);
+    const holePts = sampleArcCore(
+      pocket.x,
+      pocket.y,
+      pocket.visualRadius,
+      0,
+      Math.PI * 2,
+      POCKET_ARC_SEGMENTS,
+    );
     slateShape.holes.push(corePolylineToPath(holePts, table));
   }
   group.add(
@@ -1512,22 +2402,180 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     ),
   );
 
-  // 2. Single-piece continuous rounded mahogany top frame wrapping all 6 pocket rears seamlessly
-  const woodFrameShape = corePolylineToShape(sampleRoundedRectCore(layout.railOuterBounds), table);
-  woodFrameShape.holes.push(corePolylineToPath(buildWoodFrameInnerHole(layout), table));
+  // Cloth undercut AO + overhead triple-canopy light pool overlay (Y = 0.00025 m, renderOrder = 2)
+  const aoOverlayGeo = buildClothAoOverlayGeometry(layout, slateBounds, table);
+  const aoOverlayMesh = new THREE.Mesh(aoOverlayGeo, clothAoMaterial);
+  aoOverlayMesh.name = "snooker-cloth-ao-overlay";
+  aoOverlayMesh.rotation.x = -Math.PI * 0.5;
+  aoOverlayMesh.position.y = CLOTH_AO_OVERLAY_Y_METERS;
+  aoOverlayMesh.renderOrder = 2;
+  aoOverlayMesh.visible = clothAoLightMap !== null;
+  group.add(aoOverlayMesh);
+
+  // ===== 2. Beveled mahogany top frame + 6 ebony seam inlays + 18 pearl sights + 18 brass bolts =====
+  const beveledOuterBounds: RoundedRectBounds = {
+    minX: layout.railOuterBounds.minX + WOOD_BEVEL_SIZE,
+    maxX: layout.railOuterBounds.maxX - WOOD_BEVEL_SIZE,
+    minY: layout.railOuterBounds.minY + WOOD_BEVEL_SIZE,
+    maxY: layout.railOuterBounds.maxY - WOOD_BEVEL_SIZE,
+    cornerRadius: layout.railOuterBounds.cornerRadius - WOOD_BEVEL_SIZE,
+  };
+  const woodFrameShape = corePolylineToShape(sampleRoundedRectCore(beveledOuterBounds), table);
+  woodFrameShape.holes.push(
+    corePolylineToPath(buildBeveledWoodFrameInnerHole(layout, WOOD_BEVEL_SIZE), table),
+  );
   group.add(
     buildExtrudedFromShape(
       woodFrameShape,
-      CUSHION_TOP_HEIGHT_METERS,
-      0,
+      CUSHION_TOP_HEIGHT_METERS - WOOD_BEVEL_THICKNESS * 2,
+      WOOD_BEVEL_THICKNESS,
       mahoganyMaterial,
       "snooker-wood-frame",
       true,
       true,
+      {
+        thickness: WOOD_BEVEL_THICKNESS,
+        size: WOOD_BEVEL_SIZE,
+        segments: WOOD_BEVEL_SEGMENTS,
+      },
     ),
   );
 
-  // 3. Six custom-lofted cushion rails matching core segments & curved jaws 1:1
+  // 6 ebony inlay seam strips stopping cleanly at brass wing ends
+  const dBack = layout.cushionBackDepth;
+  const halfW = table.width * 0.5;
+  const ebonySeams: readonly {
+    readonly name: string;
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minY: number;
+    readonly maxY: number;
+  }[] = [
+    {
+      name: "ebony-seam-top-left",
+      minX: CORNER_BRASS_WING_METERS,
+      maxX: halfW - MIDDLE_BRASS_WING_METERS,
+      minY: -dBack - 0.005,
+      maxY: -dBack,
+    },
+    {
+      name: "ebony-seam-top-right",
+      minX: halfW + MIDDLE_BRASS_WING_METERS,
+      maxX: table.width - CORNER_BRASS_WING_METERS,
+      minY: -dBack - 0.005,
+      maxY: -dBack,
+    },
+    {
+      name: "ebony-seam-bottom-left",
+      minX: CORNER_BRASS_WING_METERS,
+      maxX: halfW - MIDDLE_BRASS_WING_METERS,
+      minY: table.height + dBack,
+      maxY: table.height + dBack + 0.005,
+    },
+    {
+      name: "ebony-seam-bottom-right",
+      minX: halfW + MIDDLE_BRASS_WING_METERS,
+      maxX: table.width - CORNER_BRASS_WING_METERS,
+      minY: table.height + dBack,
+      maxY: table.height + dBack + 0.005,
+    },
+    {
+      name: "ebony-seam-left",
+      minX: -dBack - 0.005,
+      maxX: -dBack,
+      minY: CORNER_BRASS_WING_METERS,
+      maxY: table.height - CORNER_BRASS_WING_METERS,
+    },
+    {
+      name: "ebony-seam-right",
+      minX: table.width + dBack,
+      maxX: table.width + dBack + 0.005,
+      minY: CORNER_BRASS_WING_METERS,
+      maxY: table.height - CORNER_BRASS_WING_METERS,
+    },
+  ];
+  for (const seam of ebonySeams) {
+    group.add(
+      buildRectMeshCore(
+        seam.minX,
+        seam.maxX,
+        seam.minY,
+        seam.maxY,
+        table,
+        0.0422,
+        0.04435,
+        ebonyMaterial,
+        seam.name,
+        false,
+        true,
+      ),
+    );
+  }
+
+  // 18 mother-of-pearl diamond aiming sights + 18 matching outer brushed brass bolt buttons
+  const sightGeo = buildPearlSightGeometry();
+  const boltGeo = buildBrassBoltButtonGeometry();
+  const sightOffset = (dBack + RAIL_OUTER_MARGIN_METERS) * 0.5;
+  const longSightXs = [
+    table.width * 0.125,
+    table.width * 0.25,
+    table.width * 0.375,
+    table.width * 0.625,
+    table.width * 0.75,
+    table.width * 0.875,
+  ];
+  const shortSightYs = [table.height * 0.25, table.height * 0.5, table.height * 0.75];
+
+  let sightIdx = 0;
+  for (const sx of longSightXs) {
+    for (const side of ["top", "bottom"] as const) {
+      const sy = side === "top" ? -sightOffset : table.height + sightOffset;
+      const sight = new THREE.Mesh(sightGeo, pearlMaterial);
+      sight.name = `rail-sight-${sightIdx}`;
+      sight.position.copy(coreToWorld(sx, sy, table, -0.044));
+      sight.receiveShadow = true;
+      group.add(sight);
+
+      const by =
+        side === "top"
+          ? -RAIL_OUTER_MARGIN_METERS
+          : table.height + RAIL_OUTER_MARGIN_METERS;
+      const bolt = new THREE.Mesh(boltGeo, brassMaterial);
+      bolt.name = `rail-bolt-${sightIdx}`;
+      bolt.position.copy(coreToWorld(sx, by, table, -0.022));
+      bolt.rotation.x = side === "top" ? -Math.PI * 0.5 : Math.PI * 0.5;
+      bolt.castShadow = true;
+      bolt.receiveShadow = true;
+      group.add(bolt);
+      sightIdx += 1;
+    }
+  }
+  for (const sy of shortSightYs) {
+    for (const side of ["left", "right"] as const) {
+      const sx = side === "left" ? -sightOffset : table.width + sightOffset;
+      const sight = new THREE.Mesh(sightGeo, pearlMaterial);
+      sight.name = `rail-sight-${sightIdx}`;
+      sight.position.copy(coreToWorld(sx, sy, table, -0.044));
+      sight.rotation.y = Math.PI * 0.5;
+      sight.receiveShadow = true;
+      group.add(sight);
+
+      const bx =
+        side === "left"
+          ? -RAIL_OUTER_MARGIN_METERS
+          : table.width + RAIL_OUTER_MARGIN_METERS;
+      const bolt = new THREE.Mesh(boltGeo, brassMaterial);
+      bolt.name = `rail-bolt-${sightIdx}`;
+      bolt.position.copy(coreToWorld(bx, sy, table, -0.022));
+      bolt.rotation.z = side === "left" ? Math.PI * 0.5 : -Math.PI * 0.5;
+      bolt.castShadow = true;
+      bolt.receiveShadow = true;
+      group.add(bolt);
+      sightIdx += 1;
+    }
+  }
+
+  // ===== 3. Six custom-lofted cushion rails matching core segments & curved jaws 1:1 =====
   for (const cushion of layout.cushions) {
     const geometry = buildCushionGeometry(cushion, table, layout.cushionNoseHeight);
     const mesh = new THREE.Mesh(geometry, cushionClothMaterial);
@@ -1537,10 +2585,14 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     group.add(mesh);
   }
 
-  // 4. Six deep pocket wells, seamless ramped leather liners, and beveled brass plates with skirts
+  // ===== 4. Pocket wells, leather liners, brass plates, 18 rivets, 6 leather shields, 6 nets & drop rails =====
   const wellCylinderGeoCache = new Map<number, THREE.CylinderGeometry>();
   const wellBottomGeoCache = new Map<number, THREE.CircleGeometry>();
+  const rivetGeo = buildBrassRivetGeometry();
+  const pocketNetGeo = buildPocketNetGeometry();
+  const pocketDropRailGeo = buildPocketDropRailGeometry();
 
+  let rivetIdx = 0;
   for (let i = 0; i < layout.pockets.length; i++) {
     const pocket = layout.pockets[i];
     const trim = layout.pocketTrimSpecs[i];
@@ -1606,18 +2658,149 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     lipMesh.castShadow = true;
     lipMesh.receiveShadow = true;
     group.add(lipMesh);
+
+    // 3 countersunk brass rivets per plate (18 total, peak Y = 0.0490m)
+    const rivetCores: CorePoint2D[] = [];
+    if (pocket.id === "top-middle" || pocket.id === "bottom-middle") {
+      const mFrame = getMiddleFrame(pocket.id, table, layout.cushions, pocket);
+      const vWing = (Math.max(0, mFrame.vBackLine) + mFrame.vOuterRail) * 0.5;
+      const vRear = (pocket.brassInnerRadius + mFrame.vOuterRail) * 0.5;
+      rivetCores.push(
+        mFrame.localToCore(-MIDDLE_BRASS_WING_METERS + 0.026, vWing),
+        mFrame.localToCore(MIDDLE_BRASS_WING_METERS - 0.026, vWing),
+        mFrame.localToCore(0, vRear),
+      );
+      const shieldGeo = buildMiddleLeatherShieldGeometry(pocket.id, table, layout.cushions, pocket);
+      const shieldMesh = new THREE.Mesh(shieldGeo, shieldLeatherMaterial);
+      shieldMesh.name = `pocket-leather-shield-${pocket.id}`;
+      shieldMesh.castShadow = true;
+      shieldMesh.receiveShadow = true;
+      group.add(shieldMesh);
+    } else {
+      const cFrame = getCornerFrame(pocket.id, table, layout.cushions);
+      const arcCenter = -RAIL_OUTER_MARGIN_METERS + RAIL_CORNER_RADIUS_METERS;
+      const diagOuter = arcCenter - RAIL_CORNER_RADIUS_METERS * Math.SQRT1_2;
+      const diagInner = -table.cornerPocketInset - pocket.brassInnerRadius * Math.SQRT1_2;
+      const diagMid = (diagOuter + diagInner) * 0.5;
+      const wingOff = (-dBack - RAIL_OUTER_MARGIN_METERS) * 0.5;
+      rivetCores.push(
+        cFrame.localToCore(CORNER_BRASS_WING_METERS - 0.022, wingOff),
+        cFrame.localToCore(wingOff, CORNER_BRASS_WING_METERS - 0.022),
+        cFrame.localToCore(diagMid, diagMid),
+      );
+      const shieldGeo = buildCornerLeatherShieldGeometry(pocket.id, table, layout.cushions);
+      const shieldMesh = new THREE.Mesh(shieldGeo, shieldLeatherMaterial);
+      shieldMesh.name = `pocket-leather-shield-${pocket.id}`;
+      shieldMesh.castShadow = true;
+      shieldMesh.receiveShadow = true;
+      group.add(shieldMesh);
+    }
+
+    for (const rc of rivetCores) {
+      const rivet = new THREE.Mesh(rivetGeo, brassMaterial);
+      rivet.name = `pocket-brass-rivet-${rivetIdx}`;
+      rivet.position.copy(coreToWorld(rc.x, rc.y, table, -BRASS_PLATE_TOP_Y_METERS));
+      rivet.castShadow = true;
+      rivet.receiveShadow = true;
+      group.add(rivet);
+      rivetIdx += 1;
+    }
+
+    // Hanging braided cotton pocket net + U-shaped brass drop rail bracket
+    const netMesh = new THREE.Mesh(pocketNetGeo, pocketNetMaterial);
+    netMesh.name = `pocket-net-${pocket.id}`;
+    const netScale = pocket.visualRadius / 0.048;
+    netMesh.scale.set(netScale, 1, netScale);
+    netMesh.position.set(worldCenter.x, 0, worldCenter.z);
+    netMesh.receiveShadow = true;
+    group.add(netMesh);
+
+    const dropRail = new THREE.Mesh(pocketDropRailGeo, brassMaterial);
+    dropRail.name = `pocket-drop-rail-${pocket.id}`;
+    dropRail.position.set(worldCenter.x, 0, worldCenter.z);
+    if (pocket.id === "top-left" || pocket.id === "bottom-right") {
+      dropRail.rotation.y = Math.PI * 0.25;
+    } else if (pocket.id === "top-right" || pocket.id === "bottom-left") {
+      dropRail.rotation.y = -Math.PI * 0.25;
+    }
+    dropRail.castShadow = true;
+    dropRail.receiveShadow = true;
+    group.add(dropRail);
   }
 
-  // 5. Continuous rounded mahogany apron skirt concentric with slate and top frame
+  // ===== 5. Architectural multi-panel apron + ebony reveal + lower double stepped molding + 2 nameplates =====
+  const revealBounds: RoundedRectBounds = {
+    minX: -EBONY_REVEAL_MARGIN_METERS,
+    maxX: table.width + EBONY_REVEAL_MARGIN_METERS,
+    minY: -EBONY_REVEAL_MARGIN_METERS,
+    maxY: table.height + EBONY_REVEAL_MARGIN_METERS,
+    cornerRadius: EBONY_REVEAL_CORNER_RADIUS_METERS,
+  };
+  const revealShape = corePolylineToShape(sampleRoundedRectCore(revealBounds), table);
+  revealShape.holes.push(corePolylineToPath(sampleRoundedRectCore(slateBounds), table));
+  group.add(
+    buildExtrudedFromShape(
+      revealShape,
+      0.008,
+      -0.008,
+      ebonyMaterial,
+      "snooker-apron-reveal",
+      true,
+      true,
+    ),
+  );
+
   const apronShape = corePolylineToShape(sampleRoundedRectCore(layout.apronBounds), table);
   apronShape.holes.push(corePolylineToPath(sampleRoundedRectCore(slateBounds), table));
   group.add(
     buildExtrudedFromShape(
       apronShape,
-      -APRON_BOTTOM_Y_METERS,
+      -APRON_BOTTOM_Y_METERS - 0.008,
       APRON_BOTTOM_Y_METERS,
       apronMaterial,
       "snooker-apron",
+      true,
+      true,
+    ),
+  );
+
+  const moldingUpperBounds: RoundedRectBounds = {
+    minX: -LOWER_MOLDING_UPPER_MARGIN_METERS,
+    maxX: table.width + LOWER_MOLDING_UPPER_MARGIN_METERS,
+    minY: -LOWER_MOLDING_UPPER_MARGIN_METERS,
+    maxY: table.height + LOWER_MOLDING_UPPER_MARGIN_METERS,
+    cornerRadius: LOWER_MOLDING_UPPER_RADIUS_METERS,
+  };
+  const moldingUpperShape = corePolylineToShape(sampleRoundedRectCore(moldingUpperBounds), table);
+  moldingUpperShape.holes.push(corePolylineToPath(sampleRoundedRectCore(slateBounds), table));
+  group.add(
+    buildExtrudedFromShape(
+      moldingUpperShape,
+      0.008,
+      -0.15,
+      mahoganyMaterial,
+      "snooker-apron-molding-upper",
+      true,
+      true,
+    ),
+  );
+
+  const moldingLowerBounds: RoundedRectBounds = {
+    minX: -LOWER_MOLDING_LOWER_MARGIN_METERS,
+    maxX: table.width + LOWER_MOLDING_LOWER_MARGIN_METERS,
+    minY: -LOWER_MOLDING_LOWER_MARGIN_METERS,
+    maxY: table.height + LOWER_MOLDING_LOWER_MARGIN_METERS,
+    cornerRadius: LOWER_MOLDING_LOWER_RADIUS_METERS,
+  };
+  const moldingLowerShape = corePolylineToShape(sampleRoundedRectCore(moldingLowerBounds), table);
+  moldingLowerShape.holes.push(corePolylineToPath(sampleRoundedRectCore(slateBounds), table));
+  group.add(
+    buildExtrudedFromShape(
+      moldingLowerShape,
+      0.008,
+      -0.158,
+      apronMaterial,
+      "snooker-apron-molding-lower",
       true,
       true,
     ),
@@ -1628,8 +2811,8 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     buildRectMeshCore(
       0.08,
       table.width - 0.08,
-      0.08,
-      table.height - 0.08,
+      0.065,
+      table.height - 0.065,
       table,
       APRON_BOTTOM_Y_METERS,
       -SLATE_THICKNESS_METERS,
@@ -1640,38 +2823,174 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     ),
   );
 
-  // 6. Eight sturdy 12ft table legs down to Y = -0.82 m with brass foot cups
-  const legHeight = APRON_BOTTOM_Y_METERS - TABLE_FLOOR_Y_METERS;
-  const footHeight = 0.04;
-  const legShaftHeight = legHeight - footHeight;
-  const legGeo = new THREE.CylinderGeometry(0.068, 0.052, legShaftHeight, 20);
-  const footGeo = new THREE.CylinderGeometry(0.056, 0.062, footHeight, 20);
-  const legXs = [0.24, table.width * 0.35, table.width * 0.65, table.width - 0.24];
-  const legYs = [0.14, table.height - 0.14];
+  // 12 modular 3-layer recessed mahogany panels (only 4 shared BoxGeometry objects)
+  const panelLongOuterGeo = new THREE.BoxGeometry(0.58, 0.092, 0.005);
+  const panelLongInnerGeo = new THREE.BoxGeometry(0.52, 0.068, 0.009);
+  const panelShortOuterGeo = new THREE.BoxGeometry(0.56, 0.092, 0.005);
+  const panelShortInnerGeo = new THREE.BoxGeometry(0.5, 0.068, 0.009);
 
+  const addThreeLayerPanel = (
+    name: string,
+    outerGeo: THREE.BoxGeometry,
+    innerGeo: THREE.BoxGeometry,
+    worldPos: THREE.Vector3,
+    rotY: number,
+    outwardX: number,
+    outwardZ: number,
+  ): void => {
+    const outer = new THREE.Mesh(outerGeo, ebonyMaterial);
+    outer.name = `${name}-outer`;
+    outer.position.set(
+      worldPos.x + outwardX * 0.0005,
+      worldPos.y,
+      worldPos.z + outwardZ * 0.0005,
+    );
+    outer.rotation.y = rotY;
+    outer.castShadow = true;
+    outer.receiveShadow = true;
+    group.add(outer);
+
+    const mid = new THREE.Mesh(innerGeo, apronMaterial);
+    mid.name = `${name}-mid`;
+    mid.position.set(
+      worldPos.x + outwardX * 0.0025,
+      worldPos.y,
+      worldPos.z + outwardZ * 0.0025,
+    );
+    mid.rotation.y = rotY;
+    mid.scale.set(1.06, 1.14, 0.65);
+    mid.castShadow = true;
+    mid.receiveShadow = true;
+    group.add(mid);
+
+    const inner = new THREE.Mesh(innerGeo, mahoganyMaterial);
+    inner.name = `${name}-inner`;
+    inner.position.set(
+      worldPos.x + outwardX * 0.003,
+      worldPos.y,
+      worldPos.z + outwardZ * 0.003,
+    );
+    inner.rotation.y = rotY;
+    inner.castShadow = true;
+    inner.receiveShadow = true;
+    group.add(inner);
+  };
+
+  const panelY = -0.078;
+  const longPanelXs = [0.48, 1.16, table.width - 1.16, table.width - 0.48];
+  const shortPanelYs = [0.52, table.height - 0.52];
+  let panelIdx = 0;
+
+  for (const px of longPanelXs) {
+    for (const side of ["top", "bottom"] as const) {
+      const py = side === "top" ? -APRON_OUTER_MARGIN_METERS : table.height + APRON_OUTER_MARGIN_METERS;
+      const outZ = side === "top" ? -1 : 1;
+      addThreeLayerPanel(
+        `apron-panel-${panelIdx}`,
+        panelLongOuterGeo,
+        panelLongInnerGeo,
+        coreToWorld(px, py, table, -panelY),
+        0,
+        0,
+        outZ,
+      );
+      panelIdx += 1;
+    }
+  }
+  for (const py of shortPanelYs) {
+    for (const side of ["left", "right"] as const) {
+      const px = side === "left" ? -APRON_OUTER_MARGIN_METERS : table.width + APRON_OUTER_MARGIN_METERS;
+      const outX = side === "left" ? -1 : 1;
+      addThreeLayerPanel(
+        `apron-panel-${panelIdx}`,
+        panelShortOuterGeo,
+        panelShortInnerGeo,
+        coreToWorld(px, py, table, -panelY),
+        Math.PI * 0.5,
+        outX,
+        0,
+      );
+      panelIdx += 1;
+    }
+  }
+
+  // 2 central etched brass tournament nameplates (front & back, center Y = -0.095m)
+  const plateBackGeo = new THREE.BoxGeometry(0.216, 0.056, 0.004);
+  const plateFaceGeo = new THREE.PlaneGeometry(0.2, 0.05);
+  const plateCenterY = -0.095;
+  for (const side of ["front", "back"] as const) {
+    const outZ = side === "front" ? 1 : -1;
+    const coreY =
+      side === "front"
+        ? table.height + APRON_OUTER_MARGIN_METERS
+        : -APRON_OUTER_MARGIN_METERS;
+    const anchor = coreToWorld(halfW, coreY, table, -plateCenterY);
+
+    const backing = new THREE.Mesh(plateBackGeo, ebonyMaterial);
+    backing.name = `nameplate-backing-${side}`;
+    backing.position.set(anchor.x, anchor.y, anchor.z + outZ * 0.002);
+    backing.castShadow = true;
+    backing.receiveShadow = true;
+    group.add(backing);
+
+    const face = new THREE.Mesh(plateFaceGeo, nameplateMaterial);
+    face.name = `nameplate-face-${side}`;
+    face.position.set(anchor.x, anchor.y, anchor.z + outZ * 0.0046);
+    face.rotation.y = side === "front" ? 0 : Math.PI;
+    face.receiveShadow = true;
+    group.add(face);
+
+    for (const rx of [-0.092, 0.092]) {
+      for (const ry of [-0.019, 0.019]) {
+        const pin = new THREE.Mesh(rivetGeo, brassMaterial);
+        pin.name = `nameplate-rivet-${side}`;
+        pin.position.set(anchor.x + rx, anchor.y + ry, anchor.z + outZ * 0.0046);
+        pin.rotation.x = outZ > 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+        pin.scale.setScalar(0.55);
+        group.add(pin);
+      }
+    }
+  }
+
+  // ===== 6. Eight classical turned carved wooden table legs (4 shared geometries x 8) =====
+  const { capitalGeo, shaftGeo, footGeo, padGeo } = buildTurnedLegGeometries();
   let legIdx = 0;
   for (const lx of legXs) {
     for (const ly of legYs) {
-      const shaftWorld = coreToWorld(lx, ly, table, -(TABLE_FLOOR_Y_METERS + footHeight + legShaftHeight * 0.5));
-      const shaft = new THREE.Mesh(legGeo, apronMaterial);
+      const capWorld = coreToWorld(lx, ly, table, 0.196);
+      const capital = new THREE.Mesh(capitalGeo, apronMaterial);
+      capital.name = `table-leg-capital-${legIdx}`;
+      capital.position.copy(capWorld);
+      capital.castShadow = true;
+      capital.receiveShadow = true;
+      group.add(capital);
+
+      const shaftWorld = coreToWorld(lx, ly, table, 0);
+      const shaft = new THREE.Mesh(shaftGeo, legWoodMaterial);
       shaft.name = `table-leg-${legIdx}`;
-      shaft.position.copy(shaftWorld);
+      shaft.position.set(shaftWorld.x, 0, shaftWorld.z);
       shaft.castShadow = true;
       shaft.receiveShadow = true;
       group.add(shaft);
 
-      const footWorld = coreToWorld(lx, ly, table, -(TABLE_FLOOR_Y_METERS + footHeight * 0.5));
       const foot = new THREE.Mesh(footGeo, brassMaterial);
       foot.name = `table-leg-foot-${legIdx}`;
-      foot.position.copy(footWorld);
+      foot.position.set(shaftWorld.x, 0, shaftWorld.z);
       foot.castShadow = true;
       foot.receiveShadow = true;
       group.add(foot);
+
+      const pad = new THREE.Mesh(padGeo, rubberMaterial);
+      pad.name = `table-leg-pad-${legIdx}`;
+      pad.position.set(shaftWorld.x, TABLE_FLOOR_Y_METERS + 0.006, shaftWorld.z);
+      pad.receiveShadow = true;
+      group.add(pad);
+
       legIdx += 1;
     }
   }
 
-  // 7. Baulk line, D-zone semicircle, and 6 color spot markings at Y = +0.0004 m
+  // ===== 7. Baulk line, D-zone semicircle, and 6 color spot markings at Y = +0.0004 m =====
   const baulkGeo = buildRibbonGeometry(
     [
       { x: layout.baulkLine.x, y: layout.baulkLine.yStart },
@@ -1708,7 +3027,211 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     group.add(spotMesh);
   }
 
+  // ===== 8. Snooker hall dark carpet floor (Y = -0.820m) & soft table ground shadow (Y = -0.818m) =====
+  const carpetGeo = new THREE.CircleGeometry(6.2, 64);
+  carpetGeo.setAttribute("uv1", carpetGeo.attributes.uv.clone());
+  const carpetMesh = new THREE.Mesh(carpetGeo, carpetMaterial);
+  carpetMesh.name = "snooker-hall-carpet";
+  carpetMesh.rotation.x = -Math.PI * 0.5;
+  carpetMesh.position.y = TABLE_FLOOR_Y_METERS;
+  carpetMesh.renderOrder = -2;
+  carpetMesh.receiveShadow = true;
+  group.add(carpetMesh);
+
+  const floorShadowGeo = new THREE.PlaneGeometry(5.4, 3.6);
+  const floorShadowMesh = new THREE.Mesh(floorShadowGeo, floorShadowMaterial);
+  floorShadowMesh.name = "snooker-table-floor-shadow";
+  floorShadowMesh.rotation.x = -Math.PI * 0.5;
+  floorShadowMesh.position.y = TABLE_FLOOR_Y_METERS + 0.002;
+  floorShadowMesh.renderOrder = -1;
+  floorShadowMesh.visible = tableFloorShadowMap !== null;
+  group.add(floorShadowMesh);
+
   let disposed = false;
+
+  const updateTextureAnisotropy = (tex: THREE.Texture | null, aniso: number): void => {
+    if (tex && tex.anisotropy !== aniso) {
+      tex.anisotropy = aniso;
+      tex.needsUpdate = true;
+    }
+  };
+
+  const toggleMaterialMap = <T extends THREE.MeshStandardMaterial>(
+    mat: T,
+    slot: "normalMap" | "roughnessMap",
+    nextTex: THREE.Texture | null,
+  ): boolean => {
+    const prevHad = mat[slot] !== null;
+    const nextHas = nextTex !== null;
+    mat[slot] = nextTex;
+    return prevHad !== nextHas;
+  };
+
+  const applyQuality = (
+    profile: QualityProfile,
+    nextMaxRendererAnisotropy?: number,
+  ): void => {
+    if (disposed) {
+      return;
+    }
+    if (
+      nextMaxRendererAnisotropy !== undefined &&
+      Number.isFinite(nextMaxRendererAnisotropy)
+    ) {
+      activeMaxAniso = Math.max(1, nextMaxRendererAnisotropy);
+    }
+    const aniso = clampAniso(profile.maxAnisotropy, activeMaxAniso);
+    const wantNormals = profile.enableClothNormalMap;
+    const wantRoughness = profile.enableClothRoughnessMap;
+
+    // Update environment reflection intensity across all table PBR materials
+    clothMaterial.envMapIntensity = 0.08 * profile.envMapIntensity;
+    cushionClothMaterial.envMapIntensity = 0.10 * profile.envMapIntensity;
+    mahoganyMaterial.envMapIntensity = 0.85 * profile.envMapIntensity;
+    apronMaterial.envMapIntensity = 0.65 * profile.envMapIntensity;
+    legWoodMaterial.envMapIntensity = 0.8 * profile.envMapIntensity;
+    ebonyMaterial.envMapIntensity = 0.55 * profile.envMapIntensity;
+    pearlMaterial.envMapIntensity = 1.15 * profile.envMapIntensity;
+    brassMaterial.envMapIntensity = 1.35 * profile.envMapIntensity;
+    nameplateMaterial.envMapIntensity = 1.25 * profile.envMapIntensity;
+    leatherMaterial.envMapIntensity = 0.55 * profile.envMapIntensity;
+    shieldLeatherMaterial.envMapIntensity = 0.62 * profile.envMapIntensity;
+    pocketNetMaterial.envMapIntensity = 0.45 * profile.envMapIntensity;
+    carpetMaterial.envMapIntensity = 0.25 * profile.envMapIntensity;
+
+    // Toggle detail normal/roughness slots (evaluate independently to avoid || short-circuiting)
+    const nextWoodNorm = wantNormals ? (woodBundle?.normalMap ?? null) : null;
+    const nextWoodRough = wantRoughness ? (woodBundle?.roughnessMap ?? null) : null;
+    const mahN = toggleMaterialMap(mahoganyMaterial, "normalMap", nextWoodNorm);
+    const mahR = toggleMaterialMap(mahoganyMaterial, "roughnessMap", nextWoodRough);
+    mahoganyMaterial.roughness = nextWoodRough ? 1.0 : 0.3;
+    if (mahN || mahR) mahoganyMaterial.needsUpdate = true;
+
+    const apronN = toggleMaterialMap(apronMaterial, "normalMap", nextWoodNorm);
+    const apronR = toggleMaterialMap(apronMaterial, "roughnessMap", nextWoodRough);
+    apronMaterial.roughness = nextWoodRough ? 1.0 : 0.42;
+    if (apronN || apronR) apronMaterial.needsUpdate = true;
+
+    const legN = toggleMaterialMap(
+      legWoodMaterial,
+      "normalMap",
+      wantNormals ? flutedLegNormalMap : null,
+    );
+    const legR = toggleMaterialMap(legWoodMaterial, "roughnessMap", nextWoodRough);
+    legWoodMaterial.roughness = nextWoodRough ? 1.0 : 0.32;
+    if (legN || legR) legWoodMaterial.needsUpdate = true;
+
+    const nextBrassNorm = wantNormals ? (brassBundle?.normalMap ?? null) : null;
+    const nextBrassRough = wantRoughness ? (brassBundle?.roughnessMap ?? null) : null;
+    const brassN = toggleMaterialMap(brassMaterial, "normalMap", nextBrassNorm);
+    const brassR = toggleMaterialMap(brassMaterial, "roughnessMap", nextBrassRough);
+    brassMaterial.roughness = nextBrassRough ? 1.0 : 0.24;
+    if (brassN || brassR) brassMaterial.needsUpdate = true;
+
+    if (
+      toggleMaterialMap(
+        nameplateMaterial,
+        "normalMap",
+        wantNormals ? (nameplateBundle?.normalMap ?? null) : null,
+      )
+    ) {
+      nameplateMaterial.needsUpdate = true;
+    }
+
+    const nextLeatherNorm = wantNormals ? leatherNormalMap : null;
+    if (toggleMaterialMap(leatherMaterial, "normalMap", nextLeatherNorm)) {
+      leatherMaterial.needsUpdate = true;
+    }
+    if (toggleMaterialMap(shieldLeatherMaterial, "normalMap", nextLeatherNorm)) {
+      shieldLeatherMaterial.needsUpdate = true;
+    }
+    if (
+      toggleMaterialMap(
+        carpetMaterial,
+        "normalMap",
+        wantNormals ? (carpetBundle?.normalMap ?? null) : null,
+      )
+    ) {
+      carpetMaterial.needsUpdate = true;
+    }
+
+    // Ground shadow deepens in performance tier where real-time directional shadows are off
+    floorShadowMaterial.opacity = profile.shadowsEnabled
+      ? profile.tier === "high"
+        ? 0.72
+        : 0.78
+      : 1.0;
+
+    // Rebuild cloth texture bundle safely: build new -> bind -> dispose old
+    const needRebuildCloth =
+      typeof document !== "undefined" &&
+      (!clothBundle ||
+        clothBundle.size !== profile.clothTextureSize ||
+        clothBundle.hasNormal !== wantNormals ||
+        clothBundle.hasRoughness !== wantRoughness);
+
+    if (needRebuildCloth) {
+      const nextBundle = createClothTextureBundle(
+        profile.clothTextureSize,
+        wantNormals,
+        wantRoughness,
+        aniso,
+      );
+      if (nextBundle) {
+        const prevBundle = clothBundle;
+        const hadColor = clothMaterial.map !== null;
+        const hadNormal = clothMaterial.normalMap !== null;
+        const hadRoughness = clothMaterial.roughnessMap !== null;
+
+        clothMaterial.color.setHex(0xf4fff8);
+        clothMaterial.map = nextBundle.colorMap;
+        clothMaterial.normalMap = nextBundle.normalMap;
+        clothMaterial.roughnessMap = nextBundle.roughnessMap;
+        clothMaterial.roughness = nextBundle.roughnessMap ? 1.0 : 0.96;
+
+        cushionClothMaterial.color.setHex(0xf7fff9);
+        cushionClothMaterial.map = nextBundle.colorMap;
+        cushionClothMaterial.normalMap = nextBundle.normalMap;
+        cushionClothMaterial.roughnessMap = nextBundle.roughnessMap;
+        cushionClothMaterial.roughness = nextBundle.roughnessMap ? 0.98 : 0.94;
+
+        const slotToggled =
+          hadColor !== (nextBundle.colorMap !== null) ||
+          hadNormal !== (nextBundle.normalMap !== null) ||
+          hadRoughness !== (nextBundle.roughnessMap !== null);
+        if (slotToggled) {
+          clothMaterial.needsUpdate = true;
+          cushionClothMaterial.needsUpdate = true;
+        }
+
+        clothBundle = nextBundle;
+        disposeClothTextureBundle(prevBundle);
+      }
+    } else if (clothBundle) {
+      updateTextureAnisotropy(clothBundle.colorMap, aniso);
+      updateTextureAnisotropy(clothBundle.normalMap, aniso);
+      updateTextureAnisotropy(clothBundle.roughnessMap, aniso);
+    }
+
+    // Update anisotropy across all 10 texture bundles
+    updateTextureAnisotropy(woodBundle?.colorMap ?? null, aniso);
+    updateTextureAnisotropy(woodBundle?.normalMap ?? null, aniso);
+    updateTextureAnisotropy(woodBundle?.roughnessMap ?? null, aniso);
+    updateTextureAnisotropy(brassBundle?.roughnessMap ?? null, aniso);
+    updateTextureAnisotropy(brassBundle?.normalMap ?? null, aniso);
+    updateTextureAnisotropy(leatherNormalMap, aniso);
+    updateTextureAnisotropy(nameplateBundle?.colorMap ?? null, aniso);
+    updateTextureAnisotropy(nameplateBundle?.normalMap ?? null, aniso);
+    updateTextureAnisotropy(pocketNetBundle?.colorMap ?? null, aniso);
+    updateTextureAnisotropy(pocketNetBundle?.alphaMap ?? null, aniso);
+    updateTextureAnisotropy(flutedLegNormalMap, aniso);
+    updateTextureAnisotropy(clothAoLightMap, aniso);
+    updateTextureAnisotropy(carpetBundle?.colorMap ?? null, aniso);
+    updateTextureAnisotropy(carpetBundle?.normalMap ?? null, aniso);
+    updateTextureAnisotropy(carpetBundle?.alphaMap ?? null, aniso);
+    updateTextureAnisotropy(tableFloorShadowMap, aniso);
+  };
+
   const dispose = (): void => {
     if (disposed) {
       return;
@@ -1726,8 +3249,21 @@ export function buildSnookerTable(table: TableDimensions): BuiltTable3D {
     });
     for (const g of geometries) g.dispose();
     for (const m of materials) m.dispose();
+
+    // Explicitly dispose all 10 texture bundles even if unbound in performance tier
+    disposeClothTextureBundle(clothBundle);
+    clothBundle = null;
+    disposeWoodTextureBundle(woodBundle);
+    disposeBrassTextureBundle(brassBundle);
+    leatherNormalMap?.dispose();
+    disposeNameplateTextureBundle(nameplateBundle);
+    disposePocketNetTextureBundle(pocketNetBundle);
+    flutedLegNormalMap?.dispose();
+    clothAoLightMap?.dispose();
+    disposeCarpetTextureBundle(carpetBundle);
+    tableFloorShadowMap?.dispose();
     group.clear();
   };
 
-  return { group, layout, dispose };
+  return { group, layout, applyQuality, dispose };
 }

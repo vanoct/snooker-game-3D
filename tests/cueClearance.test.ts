@@ -4,16 +4,18 @@ import type { BallSnapshot } from "../src/core/types";
 import {
   CUE_BASE_ELEVATION_RAD,
   CUE_MAX_VISUAL_ELEVATION_RAD,
-  CUE_TIP_SURFACE_GAP_METERS,
-  RAIL_CLEAR_HEIGHT_METERS,
+  RAIL_SLOPE_HEIGHT_METERS,
+  RAIL_SLOPE_OFFSET_METERS,
+  RAIL_WOOD_HEIGHT_METERS,
+  RAIL_WOOD_OFFSET_METERS,
   computeCueClearance,
+  computeTipSurfaceAnchorDist,
   cueRadiusAt,
   solveTangentElevation,
 } from "../src/renderer3d/cueClearance";
 
 const TABLE = STANDARD_TABLE_DIMENSIONS;
 const R = TABLE.ballRadius;
-const S_ANCHOR = R + CUE_TIP_SURFACE_GAP_METERS;
 const MAX_RATIO = DEFAULT_PHYSICS_CONFIG.maxTipOffsetRatio;
 
 function makeBall(
@@ -59,7 +61,11 @@ describe("cueClearance exact closed-form 3D solver", () => {
     expect(result.nearestObstacleDist).toBeNull();
   });
 
-  it("clears the rail edge with zero clipping along the true 3D shaft axis for sRail = 0.08m and 0.10m", () => {
+  it("clears both the cushion slope and wood frame edge with zero clipping for sRail = 0.08m and 0.10m", () => {
+    const profilePoints = [
+      { offset: RAIL_SLOPE_OFFSET_METERS, height: RAIL_SLOPE_HEIGHT_METERS },
+      { offset: RAIL_WOOD_OFFSET_METERS, height: RAIL_WOOD_HEIGHT_METERS },
+    ];
     for (const sRail of [0.08, 0.1]) {
       const cue = makeBall(0, "cue", sRail, TABLE.height * 0.5);
       const result = computeCueClearance({
@@ -73,16 +79,22 @@ describe("cueClearance exact closed-form 3D solver", () => {
 
       expect(result.blockedBy).toBe("rail");
       expect(result.clampedTipOffset.y).toBeGreaterThanOrEqual(result.minTipY - 1e-9);
-      const A = sRail - S_ANCHOR;
-      const yTip = R + result.clampedTipOffset.y * R * MAX_RATIO;
-      const rCue = cueRadiusAt(Math.max(0, A));
+      const latTip = result.clampedTipOffset.x * R * MAX_RATIO;
+      const vertTip = result.clampedTipOffset.y * R * MAX_RATIO;
+      const sAnchor = computeTipSurfaceAnchorDist(R, latTip, vertTip);
+      const yTip = R + vertTip;
       const e = result.elevationRad;
-      const shaftBottomAtRail = yTip + A * Math.tan(e) - rCue / Math.cos(e);
-      expect(shaftBottomAtRail).toBeGreaterThanOrEqual(RAIL_CLEAR_HEIGHT_METERS);
+
+      for (const pt of profilePoints) {
+        const A = sRail + pt.offset - sAnchor;
+        const rCue = cueRadiusAt(Math.max(0, A));
+        const shaftBottomAtObstacle = yTip + A * Math.tan(e) - rCue / Math.cos(e);
+        expect(shaftBottomAtObstacle).toBeGreaterThanOrEqual(pt.height);
+      }
     }
   });
 
-  it("restricts deep screw and clamps elevation safely when cue ball is frozen to baulk cushion (x = R)", () => {
+  it("restricts deep screw and keeps realistic elevation (12..36 deg) when cue ball is frozen to baulk cushion (x = R)", () => {
     const cue = makeBall(0, "cue", R, TABLE.height * 0.5);
     const result = computeCueClearance({
       cueBall: cue,
@@ -94,10 +106,25 @@ describe("cueClearance exact closed-form 3D solver", () => {
     });
 
     expect(result.blockedBy).toBe("rail");
-    expect(result.minTipY).toBe(0.82);
-    expect(result.clampedTipOffset.y).toBe(0.82);
-    expect(result.elevationRad).toBe(CUE_MAX_VISUAL_ELEVATION_RAD);
+    expect(result.minTipY).toBeGreaterThan(0.2);
+    expect(result.clampedTipOffset.y).toBeGreaterThanOrEqual(result.minTipY - 1e-9);
+    expect(result.elevationDeg).toBeGreaterThan(12);
+    expect(result.elevationDeg).toBeLessThanOrEqual(36 + 1e-9);
+    expect(result.elevationRad).toBeLessThanOrEqual(CUE_MAX_VISUAL_ELEVATION_RAD);
     expect(Number.isFinite(result.elevationDeg)).toBe(true);
+
+    // Upper-half contact keeps elevation moderate and well below 36 deg
+    const upperHalf = computeCueClearance({
+      cueBall: cue,
+      aimAngleRad: 0,
+      balls: [cue],
+      table: TABLE,
+      tipOffset: { x: 0, y: 0.8 },
+      maxTipOffsetRatio: MAX_RATIO,
+    });
+    expect(upperHalf.blockedBy).toBe("rail");
+    expect(upperHalf.elevationDeg).toBeGreaterThan(12);
+    expect(upperHalf.elevationDeg).toBeLessThanOrEqual(36 + 1e-9);
   });
 
   it("keeps true 3D perpendicular distance from blocking ball center strictly >= R + rCue", () => {
@@ -115,8 +142,11 @@ describe("cueClearance exact closed-form 3D solver", () => {
 
       expect(result.blockedBy).toBe("ball");
       expect(result.clampedTipOffset.y).toBeGreaterThanOrEqual(result.minTipY - 1e-9);
-      const A = sCenter - S_ANCHOR;
-      const yTip = R + result.clampedTipOffset.y * R * MAX_RATIO;
+      const latTip = result.clampedTipOffset.x * R * MAX_RATIO;
+      const vertTip = result.clampedTipOffset.y * R * MAX_RATIO;
+      const sAnchor = computeTipSurfaceAnchorDist(R, latTip, vertTip);
+      const A = sCenter - sAnchor;
+      const yTip = R + vertTip;
       const rCue = cueRadiusAt(Math.max(0, A));
       const e = result.elevationRad;
       const perpDist = Math.abs(A * Math.sin(e) + (yTip - R) * Math.cos(e));

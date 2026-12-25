@@ -44,7 +44,7 @@ describe("renderer3d/tableBuilder layout", () => {
   });
 
   it("matches all 12 jaw arcs at vertices and chord midpoints within 0.1 mm", () => {
-    expect(JAW_ARC_SEGMENTS).toBe(32);
+    expect(JAW_ARC_SEGMENTS).toBe(48);
 
     const seenJaws = new Set<number>();
 
@@ -120,7 +120,7 @@ describe("renderer3d/tableBuilder layout", () => {
   });
 
   it("discretizes all 6 pocket circles with chord midpoint sagitta strictly below 0.1 mm", () => {
-    expect(POCKET_ARC_SEGMENTS).toBe(64);
+    expect(POCKET_ARC_SEGMENTS).toBe(96);
     for (const pocket of layout.pockets) {
       const r = pocket.visualRadius;
       for (let i = 0; i < POCKET_ARC_SEGMENTS; i++) {
@@ -242,7 +242,7 @@ describe("renderer3d/tableBuilder layout", () => {
     expect(layout.baulkLine.yEnd).toBeCloseTo(table.height, 12);
 
     const centerY = table.height * 0.5;
-    expect(layout.dZoneArc).toHaveLength(65);
+    expect(layout.dZoneArc).toHaveLength(129);
     for (const pt of layout.dZoneArc) {
       expect(pt.x).toBeLessThanOrEqual(table.baulkLineX + 1e-12);
       const dist = Math.hypot(pt.x - table.baulkLineX, pt.y - centerY);
