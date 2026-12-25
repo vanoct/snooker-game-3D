@@ -6,8 +6,10 @@ import path from "node:path";
 import {
   FRONTEND_INPUT_PATHS,
   PORT_SCAN_LIMIT,
+  SERVER_INPUT_PATHS,
   buildBrowserCommand,
   buildNpmCommand,
+  formatHealthUrl,
   resolvePortCandidate,
 } from "./core.mjs";
 
@@ -15,7 +17,10 @@ const REQUIRED_DEPENDENCY_PATHS = [
   "node_modules",
   "node_modules/vite/package.json",
   "node_modules/three/package.json",
+  "node_modules/ws/package.json",
 ];
+
+const MAX_HTTP_BODY_BYTES = 64 * 1024;
 
 /**
  * 读取单个文件的 mtimeMs；不存在或不可访问时返回 null。
@@ -99,13 +104,15 @@ export function getLatestMtimeMs(projectRoot, relativePaths) {
 }
 
 /**
- * 采集前端构建产物及源文件的时间戳快照。
+ * 采集前端与服务端构建产物及源文件的时间戳快照。
  * @param {string} projectRoot
  */
 export function collectBuildSnapshot(projectRoot) {
   return {
     frontendArtifactMtimeMs: getFileMtimeMs(path.join(projectRoot, "dist", "index.html")),
     frontendLatestInputMtimeMs: getLatestMtimeMs(projectRoot, FRONTEND_INPUT_PATHS),
+    serverArtifactMtimeMs: getFileMtimeMs(path.join(projectRoot, "dist-server", "index.mjs")),
+    serverLatestInputMtimeMs: getLatestMtimeMs(projectRoot, SERVER_INPUT_PATHS),
   };
 }
 
@@ -161,7 +168,7 @@ export async function isPortFree(port) {
   return tryListenOnHost(port, "127.0.0.1");
 }
 
-function httpGet(url, timeoutMs) {
+function httpGet(url, timeoutMs, collectBody = true) {
   return new Promise((resolve) => {
     let settled = false;
     let req;
@@ -169,7 +176,7 @@ function httpGet(url, timeoutMs) {
 
     const timer = setTimeout(() => {
       if (req) req.destroy();
-      done({ ok: false, statusCode: 0 });
+      done({ ok: false, statusCode: 0, body: "" });
     }, effectiveTimeout);
 
     const done = (result) => {
@@ -181,26 +188,79 @@ function httpGet(url, timeoutMs) {
 
     try {
       req = http.get(url, { agent: false }, (res) => {
-        const statusCode = res.statusCode ?? 0;
-        res.on("error", () => {
-          // ignore response drain errors after status is captured
+        if (!collectBody) {
+          res.resume();
+          res.on("end", () => {
+            done({
+              ok: true,
+              statusCode: res.statusCode ?? 0,
+              body: "",
+            });
+          });
+          res.on("error", () => {
+            done({ ok: false, statusCode: 0, body: "" });
+          });
+          return;
+        }
+
+        const chunks = [];
+        let totalBytes = 0;
+
+        res.on("data", (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_HTTP_BODY_BYTES) {
+            req.destroy();
+            done({ ok: false, statusCode: 0, body: "" });
+            return;
+          }
+          chunks.push(buf);
         });
-        res.resume();
-        done({ ok: true, statusCode });
+        res.on("end", () => {
+          done({
+            ok: true,
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", () => {
+          done({ ok: false, statusCode: 0, body: "" });
+        });
       });
     } catch {
-      done({ ok: false, statusCode: 0 });
+      done({ ok: false, statusCode: 0, body: "" });
       return;
     }
 
     req.on("error", () => {
-      done({ ok: false, statusCode: 0 });
+      done({ ok: false, statusCode: 0, body: "" });
     });
   });
 }
 
+function isHealthOkResponse(response) {
+  if (!response.ok || response.statusCode !== 200) return false;
+  try {
+    const parsed = JSON.parse(response.body);
+    return parsed !== null && typeof parsed === "object" && parsed.ok === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 查找可用端口。
+ * 探测指定端口是否已有本游戏服务端在运行（GET /health 返回 200 且 { ok: true }）。
+ * @param {number} port
+ * @param {number} [timeoutMs]
+ * @returns {Promise<boolean>}
+ */
+export async function probeSnookerHealth(port, timeoutMs = 1500) {
+  const response = await httpGet(formatHealthUrl(port), timeoutMs, true);
+  return isHealthOkResponse(response);
+}
+
+/**
+ * 查找可用端口，并在首选端口被占用时探测是否为本游戏服务。
  * @param {{
  *   preferredPort: number,
  *   isExplicit: boolean,
@@ -212,12 +272,36 @@ export async function findAvailablePort({
   isExplicit,
   maxScan = PORT_SCAN_LIMIT,
 }) {
-  return resolvePortCandidate({
+  const result = await resolvePortCandidate({
     preferredPort,
     isExplicit,
     probePortFree: isPortFree,
     maxScan,
   });
+
+  if (!result.ok) {
+    const existingGameServer =
+      result.conflictPort !== undefined
+        ? await probeSnookerHealth(result.conflictPort)
+        : false;
+    return {
+      ...result,
+      existingGameServer,
+    };
+  }
+
+  if (result.shifted) {
+    const existingGameServer = await probeSnookerHealth(preferredPort);
+    return {
+      ...result,
+      existingGameServer,
+    };
+  }
+
+  return {
+    ...result,
+    existingGameServer: false,
+  };
 }
 
 function sleep(ms) {
@@ -225,9 +309,11 @@ function sleep(ms) {
 }
 
 /**
- * 轮询目标 URL 直至返回 HTTP 200；若子进程提前退出则立即快速失败。
+ * 轮询服务就绪状态；若子进程提前退出则立即快速失败。
+ * 非健康检查模式使用 res.resume() 丢弃响应体，兼容大于 64 KB 的页面响应。
  * @param {{
  *   url: string,
+ *   expectHealthJson?: boolean,
  *   isChildAlive?: () => boolean,
  *   intervalMs?: number,
  *   timeoutMs?: number,
@@ -235,6 +321,7 @@ function sleep(ms) {
  */
 export async function waitForReady({
   url,
+  expectHealthJson = false,
   isChildAlive = () => true,
   intervalMs = 200,
   timeoutMs = 30000,
@@ -259,7 +346,7 @@ export async function waitForReady({
       };
     }
 
-    const response = await httpGet(url, Math.min(2000, remainingMs));
+    const response = await httpGet(url, Math.min(2000, remainingMs), expectHealthJson);
     if (!isChildAlive()) {
       return {
         ok: false,
@@ -268,7 +355,11 @@ export async function waitForReady({
       };
     }
 
-    if (response.ok && response.statusCode === 200) {
+    const ready = expectHealthJson
+      ? isHealthOkResponse(response)
+      : response.ok && response.statusCode === 200;
+
+    if (ready) {
       return { ok: true };
     }
 
@@ -357,33 +448,18 @@ export function runNpmCommand(projectRoot, args) {
 }
 
 /**
- * 启动 Vite 静态预览服务，优先直接调用 node_modules/vite/bin/vite.js。
+ * 启动已构建的 3D 斯诺克服务端。
  * @param {string} projectRoot
  * @param {number} port
  */
-export function spawnVitePreview(projectRoot, port) {
-  const viteBin = path.join(projectRoot, "node_modules", "vite", "bin", "vite.js");
-  if (existsSync(viteBin)) {
-    return spawn(
-      process.execPath,
-      [viteBin, "preview", "--host", "--port", String(port), "--strictPort"],
-      {
-        cwd: projectRoot,
-        stdio: "inherit",
-      },
-    );
-  }
-  const spec = buildNpmCommand([
-    "run",
-    "preview",
-    "--",
-    "--host",
-    "--port",
-    String(port),
-    "--strictPort",
-  ]);
-  return spawn(spec.command, spec.args, {
+export function spawnGameServer(projectRoot, port) {
+  const entry = path.join(projectRoot, "dist-server", "index.mjs");
+  return spawn(process.execPath, [entry], {
     cwd: projectRoot,
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
     stdio: "inherit",
   });
 }

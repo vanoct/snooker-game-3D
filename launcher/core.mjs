@@ -1,6 +1,6 @@
 export const DEFAULT_PORTS = Object.freeze({
-  quick: 4173,
-  rebuild: 4173,
+  quick: 3000,
+  rebuild: 3000,
   dev: 5173,
 });
 
@@ -15,6 +15,15 @@ export const FRONTEND_INPUT_PATHS = Object.freeze([
   "package-lock.json",
   "src",
   "public",
+]);
+
+export const SERVER_INPUT_PATHS = Object.freeze([
+  "server",
+  "src/core",
+  "src/shared",
+  "tsconfig.server.json",
+  "package.json",
+  "package-lock.json",
 ]);
 
 const VALID_MODES = new Set(["quick", "rebuild", "dev"]);
@@ -151,11 +160,13 @@ export function parseMenuChoice(input) {
 }
 
 /**
- * 根据模式和构建时间戳快照生成单端静态构建计划。
+ * 根据模式和构建时间戳快照生成构建计划。
  * @param {"quick" | "rebuild" | "dev"} mode
  * @param {{
  *   frontendArtifactMtimeMs: number | null,
  *   frontendLatestInputMtimeMs: number | null,
+ *   serverArtifactMtimeMs: number | null,
+ *   serverLatestInputMtimeMs: number | null,
  * }} snapshot
  */
 export function assessBuildPlan(mode, snapshot) {
@@ -163,15 +174,17 @@ export function assessBuildPlan(mode, snapshot) {
     return {
       scripts: [],
       needsFrontend: false,
+      needsServer: false,
       reasons: ["开发模式直接启动 Vite，无需预构建。"],
     };
   }
 
   if (mode === "rebuild") {
     return {
-      scripts: ["build"],
+      scripts: ["build", "build:server"],
       needsFrontend: true,
-      reasons: ["已选择重新构建前端静态产物。"],
+      needsServer: true,
+      reasons: ["已选择重新构建前端与服务端。"],
     };
   }
 
@@ -187,17 +200,35 @@ export function assessBuildPlan(mode, snapshot) {
 
   if (frontendMissing) {
     scripts.push("build");
-    reasons.push("构建产物 dist/index.html 缺失，需要执行构建。");
+    reasons.push("前端构建产物 dist/index.html 缺失，需要执行构建。");
   } else if (frontendOutdated) {
     scripts.push("build");
-    reasons.push("源文件晚于 dist/index.html 更新，需要重新构建。");
-  } else {
-    reasons.push("构建产物 dist/index.html 已是最新，跳过构建。");
+    reasons.push("前端源文件晚于 dist/index.html 更新，需要重新构建。");
+  }
+
+  const serverMissing = snapshot.serverArtifactMtimeMs === null;
+  const serverOutdated =
+    !serverMissing &&
+    snapshot.serverLatestInputMtimeMs !== null &&
+    snapshot.serverLatestInputMtimeMs > snapshot.serverArtifactMtimeMs;
+  const needsServer = serverMissing || serverOutdated;
+
+  if (serverMissing) {
+    scripts.push("build:server");
+    reasons.push("服务端构建产物 dist-server/index.mjs 缺失，需要执行构建。");
+  } else if (serverOutdated) {
+    scripts.push("build:server");
+    reasons.push("服务端或共享源文件晚于 dist-server/index.mjs 更新，需要重新构建。");
+  }
+
+  if (scripts.length === 0) {
+    reasons.push("前端与服务端构建产物已是最新，跳过构建。");
   }
 
   return {
     scripts,
     needsFrontend,
+    needsServer,
     reasons,
   };
 }
@@ -332,6 +363,14 @@ export function formatLocalUrl(port) {
 }
 
 /**
+ * 格式化服务端健康检查地址。
+ * @param {number} port
+ */
+export function formatHealthUrl(port) {
+  return `http://127.0.0.1:${port}/health`;
+}
+
+/**
  * 格式化命令行帮助文案。
  */
 export function formatHelpText() {
@@ -345,8 +384,8 @@ export function formatHelpText() {
     "",
     "选项：",
     "  --mode <quick|rebuild|dev>  指定启动模式：",
-    "                              quick   快速启动（默认，按需构建并启动 Vite Preview）",
-    "                              rebuild 重新构建静态产物并启动 Vite Preview",
+    "                              quick   快速启动（默认，按需构建并启动本机/局域网服务）",
+    "                              rebuild 重新构建前端与服务端并启动",
     "                              dev     启动 Vite 前端开发服务",
     "  --port <1-65535>            显式指定端口（冲突时报错不顺延；也读取 PORT 环境变量）",
     "  --no-browser                启动就绪后不自动打开浏览器",
@@ -355,7 +394,7 @@ export function formatHelpText() {
     "",
     "示例：",
     "  node launcher/cli.mjs --mode quick",
-    "  node launcher/cli.mjs --mode quick --port 4200 --no-browser",
+    "  node launcher/cli.mjs --mode quick --port 3123 --no-browser",
     "  node launcher/cli.mjs --mode dev --dry-run",
   ].join("\n");
 }

@@ -1,12 +1,14 @@
 interface ShortcutsHelpModalProps {
   readonly open: boolean;
   readonly isMatchMode?: boolean;
+  readonly isOnlineMode?: boolean;
   readonly onClose: () => void;
 }
 
 export function ShortcutsHelpModal({
   open,
   isMatchMode = false,
+  isOnlineMode = false,
   onClose,
 }: ShortcutsHelpModalProps) {
   if (!open) {
@@ -58,9 +60,11 @@ export function ShortcutsHelpModal({
               <div className="help-item">
                 <dt><kbd>G</kbd></dt>
                 <dd>
-                  {isMatchMode
-                    ? "循环切换辅助线档位（练习 / 标准 / 硬核）"
-                    : "循环切换辅助线档位（新手 / 练习 / 标准 / 硬核）"}
+                  {isOnlineMode
+                    ? "联机房间已统一锁定辅助线档位（不可私自更改）"
+                    : isMatchMode
+                      ? "循环切换辅助线档位（练习 / 标准 / 硬核）"
+                      : "循环切换辅助线档位（新手 / 练习 / 标准 / 硬核）"}
                 </dd>
               </div>
               <div className="help-item"><dt><kbd>T</kbd></dt><dd>显示 / 隐藏上一杆轨迹残影</dd></div>
@@ -80,6 +84,15 @@ export function ShortcutsHelpModal({
                     : "悔杆恢复上一杆前局面"}
                 </dd>
               </div>
+              {isOnlineMode && (
+                <div className="help-item">
+                  <dt>联机观战</dt>
+                  <dd>
+                    对手回合可自由切换 <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> 机位、
+                    <kbd>Q</kbd>/<kbd>E</kbd> 调眼高、环绕缩放与 <kbd>V</kbd> 俯视小窗
+                  </dd>
+                </div>
+              )}
             </dl>
           </section>
           <section className="help-group">

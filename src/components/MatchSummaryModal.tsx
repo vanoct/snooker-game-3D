@@ -1,8 +1,17 @@
 import type { FrameResultSummary, MatchPhase, MatchState } from "../core/types";
 
+export interface MatchSummaryOnlineState {
+  readonly myReady: boolean;
+  readonly opponentReady: boolean;
+  readonly opponentName: string;
+  readonly opponentConnected: boolean;
+  readonly opponentLeftRoom?: boolean;
+}
+
 interface MatchSummaryModalProps {
   readonly phase: MatchPhase;
   readonly match: MatchState;
+  readonly onlineState?: MatchSummaryOnlineState | null;
   readonly onStartNextFrame: () => void;
   readonly onRematch: () => void;
   readonly onOpenNewSetup: () => void;
@@ -18,6 +27,7 @@ const REASON_LABELS: Record<FrameResultSummary["reason"], string> = {
 export function MatchSummaryModal({
   phase,
   match,
+  onlineState = null,
   onStartNextFrame,
   onRematch,
   onOpenNewSetup,
@@ -119,31 +129,67 @@ export function MatchSummaryModal({
           </div>
         )}
 
+        {onlineState && (
+          <p className="match-modal-note">
+            {onlineState.opponentLeftRoom
+              ? `${onlineState.opponentName} 已离开房间，可返回练球或重新建房。`
+              : !onlineState.opponentConnected
+                ? `${onlineState.opponentName} 当前已掉线，等待其重连后再继续。`
+                : onlineState.myReady
+                  ? `你已就绪，正在等待 ${onlineState.opponentName} 确认…`
+                  : onlineState.opponentReady
+                    ? `${onlineState.opponentName} 已就绪，请点击按钮确认开始。`
+                    : "双方均点击确认后立即进入下一局 / 再来一场。"}
+          </p>
+        )}
+
         <div className="match-modal-actions">
           {!isMatchOver ? (
             <button
               type="button"
               className="hud-btn hud-btn-primary"
+              disabled={
+                onlineState !== null &&
+                (onlineState.myReady ||
+                  Boolean(onlineState.opponentLeftRoom) ||
+                  !onlineState.opponentConnected)
+              }
               onClick={onStartNextFrame}
             >
-              开始第 {match.frameNumber + 1} 局（{nextBreaker.name} 开球）
+              {onlineState
+                ? onlineState.myReady
+                  ? "已就绪 · 等待对手…"
+                  : `准备开始第 ${match.frameNumber + 1} 局（${nextBreaker.name} 开球）`
+                : `开始第 ${match.frameNumber + 1} 局（${nextBreaker.name} 开球）`}
             </button>
           ) : (
             <>
               <button
                 type="button"
                 className="hud-btn hud-btn-primary"
+                disabled={
+                  onlineState !== null &&
+                  (onlineState.myReady ||
+                    Boolean(onlineState.opponentLeftRoom) ||
+                    !onlineState.opponentConnected)
+                }
                 onClick={onRematch}
               >
-                再来一场（同配置）
+                {onlineState
+                  ? onlineState.myReady
+                    ? "已申请再来一场 · 等待对手…"
+                    : "准备再来一场（同配置）"
+                  : "再来一场（同配置）"}
               </button>
-              <button
-                type="button"
-                className="hud-btn is-amber"
-                onClick={onOpenNewSetup}
-              >
-                修改对局设置
-              </button>
+              {!onlineState && (
+                <button
+                  type="button"
+                  className="hud-btn is-amber"
+                  onClick={onOpenNewSetup}
+                >
+                  修改对局设置
+                </button>
+              )}
             </>
           )}
           <button
@@ -151,7 +197,7 @@ export function MatchSummaryModal({
             className="hud-btn"
             onClick={onExitToPractice}
           >
-            返回单人练球
+            {onlineState ? "离开房间并返回练球" : "返回单人练球"}
           </button>
         </div>
       </section>

@@ -43,7 +43,7 @@ import {
   type MatchGuidelineLevel,
 } from "./guidelinePolicy";
 
-export type AppSessionMode = "practice" | "local-match";
+export type AppSessionMode = "practice" | "local-match" | "online-match";
 
 export type AnySessionPhase = SessionPhase | MatchPhase;
 
@@ -71,7 +71,10 @@ export interface UnifiedSessionView {
   readonly mode: AppSessionMode;
   readonly epoch: number;
   readonly isMatch: boolean;
+  readonly isOnline: boolean;
   readonly isCompetitive: boolean;
+  readonly mySeat: PlayerSeat | null;
+  readonly isMyTurn: boolean;
   readonly phase: AnySessionPhase;
   readonly table: TableDimensions;
   readonly physics: PhysicsConfig;
@@ -229,7 +232,10 @@ function buildPracticeView(
     mode: "practice",
     epoch,
     isMatch: false,
+    isOnline: false,
     isCompetitive,
+    mySeat: null,
+    isMyTurn: true,
     phase,
     table: snap.table,
     physics: snap.physics,
@@ -277,33 +283,54 @@ function buildPracticeView(
   };
 }
 
-function buildMatchView(
+export interface MatchSnapshotProjectionOptions {
+  readonly mode?: "local-match" | "online-match";
+  readonly epoch: number;
+  readonly matchConfig: LocalMatchConfig;
+  readonly practiceGuideline: GuidelineLevel;
+  readonly matchGuideline: MatchGuidelineLevel;
+  readonly mySeat?: PlayerSeat | null;
+}
+
+export function projectMatchSnapshotToView(
   snap: MatchSnapshot,
-  epoch: number,
-  matchConfig: LocalMatchConfig,
-  practiceGuideline: GuidelineLevel,
-  matchGuideline: MatchGuidelineLevel,
+  options: MatchSnapshotProjectionOptions,
 ): UnifiedSessionView {
+  const {
+    mode = "local-match",
+    epoch,
+    matchConfig,
+    practiceGuideline,
+    matchGuideline,
+    mySeat = null,
+  } = options;
+  const isOnline = mode === "online-match";
   const { match, phase } = snap;
   const hasCue = snap.balls.some((b) => b.kind === "cue" && !b.potted);
-  const needsFreeBallPick =
-    phase === "AIMING" &&
-    match.isFreeBallActive &&
-    match.freeBallBallId === null;
-  const needsColorNomination =
-    phase === "AIMING" &&
-    !match.isFreeBallActive &&
-    match.ballOn.kind === "any-color";
   const activeActorSeat: PlayerSeat =
     phase === "FOUL_DECISION"
       ? (match.pendingFoulDecision?.decisionSeat ?? match.activeSeat)
       : match.activeSeat;
+  const isMyTurn = isOnline ? mySeat !== null && activeActorSeat === mySeat : true;
+  const needsFreeBallPick =
+    isMyTurn &&
+    phase === "AIMING" &&
+    match.isFreeBallActive &&
+    match.freeBallBallId === null;
+  const needsColorNomination =
+    isMyTurn &&
+    phase === "AIMING" &&
+    !match.isFreeBallActive &&
+    match.ballOn.kind === "any-color";
 
   return {
-    mode: "local-match",
+    mode,
     epoch,
     isMatch: true,
+    isOnline,
     isCompetitive: true,
+    mySeat,
+    isMyTurn,
     phase,
     table: snap.table,
     physics: snap.physics,
@@ -338,13 +365,14 @@ function buildMatchView(
     practiceGuideline,
     matchGuideline,
 
-    canPlaceCueBall: phase === "PLACING_CUE_BALL",
+    canPlaceCueBall: isMyTurn && phase === "PLACING_CUE_BALL",
     canDragBalls: false,
     needsFreeBallPick,
     needsColorNomination,
-    canStrike: phase === "AIMING" && !needsFreeBallPick && hasCue,
-    foulDecisionRequired: phase === "FOUL_DECISION",
+    canStrike: isMyTurn && phase === "AIMING" && !needsFreeBallPick && hasCue,
+    foulDecisionRequired: isMyTurn && phase === "FOUL_DECISION",
     canConcede:
+      isMyTurn &&
       phase !== "SIMULATING" &&
       phase !== "FRAME_OVER" &&
       phase !== "MATCH_OVER",
@@ -352,6 +380,22 @@ function buildMatchView(
     canUndo: false,
     undoDepth: 0,
   };
+}
+
+function buildMatchView(
+  snap: MatchSnapshot,
+  epoch: number,
+  matchConfig: LocalMatchConfig,
+  practiceGuideline: GuidelineLevel,
+  matchGuideline: MatchGuidelineLevel,
+): UnifiedSessionView {
+  return projectMatchSnapshotToView(snap, {
+    mode: "local-match",
+    epoch,
+    matchConfig,
+    practiceGuideline,
+    matchGuideline,
+  });
 }
 
 /**

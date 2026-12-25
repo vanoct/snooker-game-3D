@@ -7,12 +7,35 @@ import type {
   PottedBallKind,
 } from "../core/types";
 
+import type { OnlineGuidelineLevel, RoomSeatSummary } from "../shared/protocol";
+import type { OnlineConnectionState } from "../net/onlineClient";
+
+export interface MatchOnlineTopMeta {
+  readonly roomCode: string;
+  readonly connectionState: OnlineConnectionState;
+  readonly lockedGuidelineLevel: OnlineGuidelineLevel;
+}
+
+const ONLINE_CONN_LABELS: Record<OnlineConnectionState, string> = {
+  connected: "在线",
+  connecting: "连接中",
+  reconnecting: "重连中",
+  disconnected: "已断线",
+};
+
+const ONLINE_GUIDELINE_LABELS: Record<OnlineGuidelineLevel, string> = {
+  practice: "练习",
+  standard: "标准",
+  hardcore: "硬核",
+};
+
 interface MatchTopScoreBarProps {
   readonly phase: MatchPhase;
   readonly match: MatchState;
   readonly activeActorSeat: PlayerSeat | null;
   readonly ballOnText: string;
   readonly ballOnDotClass: string;
+  readonly onlineMeta?: MatchOnlineTopMeta | null;
 }
 
 export function MatchTopScoreBar({
@@ -20,6 +43,7 @@ export function MatchTopScoreBar({
   match,
   ballOnText,
   ballOnDotClass,
+  onlineMeta = null,
 }: MatchTopScoreBarProps) {
   const [p0, p1] = match.players;
   const isEnded = phase === "FRAME_OVER" || phase === "MATCH_OVER";
@@ -29,6 +53,23 @@ export function MatchTopScoreBar({
 
   return (
     <div className="match-top-bar" aria-label="对局概况">
+      {onlineMeta && (
+        <>
+          <span
+            className={`online-room-chip ${onlineMeta.connectionState === "connected" ? "is-connected" : "is-warn"}`}
+            title={`联机房间 ${onlineMeta.roomCode} · 锁定档位：${ONLINE_GUIDELINE_LABELS[onlineMeta.lockedGuidelineLevel]}`}
+          >
+            <span className="online-room-dot" aria-hidden="true" />
+            <span>房 {onlineMeta.roomCode}</span>
+            <span className="online-room-sep">·</span>
+            <span>{ONLINE_CONN_LABELS[onlineMeta.connectionState]}</span>
+            <span className="online-room-sep">·</span>
+            <span>锁定{ONLINE_GUIDELINE_LABELS[onlineMeta.lockedGuidelineLevel]}</span>
+          </span>
+          <span className="hud-bar-divider" aria-hidden="true" />
+        </>
+      )}
+
       <span
         className="match-bar-frames"
         title={`第 ${match.frameNumber} 局 · 先胜 ${match.framesToWin} 局`}
@@ -68,6 +109,8 @@ interface MatchCornerScoreboardsProps {
   readonly phase: MatchPhase;
   readonly match: MatchState;
   readonly activeActorSeat: PlayerSeat | null;
+  readonly mySeat?: PlayerSeat | null;
+  readonly seatSummaries?: readonly [RoomSeatSummary | null, RoomSeatSummary | null] | null;
 }
 
 const POTTED_BALL_ORDER: readonly PottedBallKind[] = [
@@ -105,6 +148,8 @@ export function MatchCornerScoreboards({
   phase,
   match,
   activeActorSeat,
+  mySeat = null,
+  seatSummaries = null,
 }: MatchCornerScoreboardsProps) {
   const isEnded = phase === "FRAME_OVER" || phase === "MATCH_OVER";
   const isFoulDecision = phase === "FOUL_DECISION";
@@ -114,6 +159,10 @@ export function MatchCornerScoreboards({
       {match.players.map((player) => {
         const isActive = !isEnded && activeActorSeat === player.seat;
         const isRight = player.seat === 1;
+        const isMine = mySeat !== null && mySeat === player.seat;
+        const seatSummary = seatSummaries?.[player.seat] ?? null;
+        const isOffline = seatSummary !== null && !seatSummary.connected;
+        const hasLeftRoom = Boolean(seatSummary?.leftRoom);
         const turnBadgeText = isEnded
           ? match.matchWinnerSeat === player.seat
             ? "获胜"
@@ -127,7 +176,7 @@ export function MatchCornerScoreboards({
         return (
           <aside
             key={player.seat}
-            className={`match-corner-card seat-${player.seat} ${isRight ? "is-right" : "is-left"} ${isActive ? "is-active" : "is-standby"}`}
+            className={`match-corner-card seat-${player.seat} ${isRight ? "is-right" : "is-left"} ${isActive ? "is-active" : "is-standby"} ${isOffline ? "is-offline" : ""}`}
             aria-label={`${player.name} 计分板`}
           >
             <div className="match-corner-accent" aria-hidden="true" />
@@ -138,11 +187,18 @@ export function MatchCornerScoreboards({
                 <span className="match-corner-name" title={player.name}>
                   {player.name}
                 </span>
+                {isMine && <span className="match-me-chip">我方</span>}
               </div>
               <span className={`match-corner-turn-badge ${isActive ? "is-active" : ""}`}>
                 {turnBadgeText}
               </span>
             </div>
+
+            {isOffline && (
+              <div className={`match-conn-strip ${hasLeftRoom ? "is-left-room" : ""}`} role="status">
+                {hasLeftRoom ? "已离开" : "已掉线 · 等待重连"}
+              </div>
+            )}
 
             <div className="match-corner-hero">
               <div className="match-corner-score-wrap">

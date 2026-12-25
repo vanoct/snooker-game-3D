@@ -10,6 +10,7 @@ import {
   assessBuildPlan,
   buildBrowserCommand,
   buildNpmCommand,
+  formatHealthUrl,
   formatHelpText,
   formatLocalUrl,
   parseCliArgs,
@@ -22,6 +23,7 @@ import {
   getFileMtimeMs,
   getLatestMtimeMs,
   isPortFree,
+  probeSnookerHealth,
   waitForReady,
 } from "../launcher/runtime.mjs";
 
@@ -56,11 +58,11 @@ describe("launcher/core parseCliArgs", () => {
       },
     });
 
-    expect(parseCliArgs(["--mode=rebuild", "--port=4250", "-h"], {})).toEqual({
+    expect(parseCliArgs(["--mode=rebuild", "--port=3250", "-h"], {})).toEqual({
       ok: true,
       value: {
         mode: "rebuild",
-        port: 4250,
+        port: 3250,
         isPortExplicit: true,
         noBrowser: false,
         dryRun: false,
@@ -70,17 +72,17 @@ describe("launcher/core parseCliArgs", () => {
   });
 
   it("reads env.PORT as explicit port and lets --port override it", () => {
-    const fromEnv = parseCliArgs([], { PORT: "4100" });
+    const fromEnv = parseCliArgs([], { PORT: "3100" });
     expect(fromEnv.ok).toBe(true);
     if (fromEnv.ok) {
-      expect(fromEnv.value.port).toBe(4100);
+      expect(fromEnv.value.port).toBe(3100);
       expect(fromEnv.value.isPortExplicit).toBe(true);
     }
 
-    const overridden = parseCliArgs(["--port", "4200"], { PORT: "4100" });
+    const overridden = parseCliArgs(["--port", "3200"], { PORT: "3100" });
     expect(overridden.ok).toBe(true);
     if (overridden.ok) {
-      expect(overridden.value.port).toBe(4200);
+      expect(overridden.value.port).toBe(3200);
       expect(overridden.value.isPortExplicit).toBe(true);
     }
   });
@@ -97,7 +99,7 @@ describe("launcher/core parseCliArgs", () => {
     expect(badPort.ok).toBe(false);
     if (!badPort.ok) expect(badPort.error).toContain("65535");
 
-    const nonDecimalPort = parseCliArgs(["--port=4173abc"], {});
+    const nonDecimalPort = parseCliArgs(["--port=3000abc"], {});
     expect(nonDecimalPort.ok).toBe(false);
 
     const badEnvPort = parseCliArgs([], { PORT: "0" });
@@ -141,47 +143,70 @@ describe("launcher/core parseMenuChoice", () => {
   });
 });
 
-describe("launcher/core assessBuildPlan", () => {
-  it("covers all 5 single-tier build plan combinations", () => {
+describe("launcher/core assessBuildPlan (dual frontend + server build)", () => {
+  it("covers dev, rebuild, and all quick dual-build combinations", () => {
     const devPlan = assessBuildPlan("dev", {
       frontendArtifactMtimeMs: null,
       frontendLatestInputMtimeMs: null,
+      serverArtifactMtimeMs: null,
+      serverLatestInputMtimeMs: null,
     });
     expect(devPlan.scripts).toEqual([]);
     expect(devPlan.needsFrontend).toBe(false);
+    expect(devPlan.needsServer).toBe(false);
 
     const rebuildPlan = assessBuildPlan("rebuild", {
       frontendArtifactMtimeMs: 200,
       frontendLatestInputMtimeMs: 100,
+      serverArtifactMtimeMs: 200,
+      serverLatestInputMtimeMs: 100,
     });
-    expect(rebuildPlan.scripts).toEqual(["build"]);
+    expect(rebuildPlan.scripts).toEqual(["build", "build:server"]);
     expect(rebuildPlan.needsFrontend).toBe(true);
+    expect(rebuildPlan.needsServer).toBe(true);
 
-    const quickMissing = assessBuildPlan("quick", {
+    const quickBothMissing = assessBuildPlan("quick", {
       frontendArtifactMtimeMs: null,
       frontendLatestInputMtimeMs: 100,
+      serverArtifactMtimeMs: null,
+      serverLatestInputMtimeMs: 100,
     });
-    expect(quickMissing.scripts).toEqual(["build"]);
-    expect(quickMissing.needsFrontend).toBe(true);
+    expect(quickBothMissing.scripts).toEqual(["build", "build:server"]);
 
-    const quickOutdated = assessBuildPlan("quick", {
+    const quickFrontendOnly = assessBuildPlan("quick", {
       frontendArtifactMtimeMs: 100,
       frontendLatestInputMtimeMs: 200,
+      serverArtifactMtimeMs: 200,
+      serverLatestInputMtimeMs: 100,
     });
-    expect(quickOutdated.scripts).toEqual(["build"]);
-    expect(quickOutdated.needsFrontend).toBe(true);
+    expect(quickFrontendOnly.scripts).toEqual(["build"]);
+    expect(quickFrontendOnly.needsFrontend).toBe(true);
+    expect(quickFrontendOnly.needsServer).toBe(false);
+
+    const quickServerOnly = assessBuildPlan("quick", {
+      frontendArtifactMtimeMs: 200,
+      frontendLatestInputMtimeMs: 100,
+      serverArtifactMtimeMs: 100,
+      serverLatestInputMtimeMs: 200,
+    });
+    expect(quickServerOnly.scripts).toEqual(["build:server"]);
+    expect(quickServerOnly.needsFrontend).toBe(false);
+    expect(quickServerOnly.needsServer).toBe(true);
 
     const quickUpToDate = assessBuildPlan("quick", {
       frontendArtifactMtimeMs: 200,
       frontendLatestInputMtimeMs: 100,
+      serverArtifactMtimeMs: 200,
+      serverLatestInputMtimeMs: 100,
     });
     expect(quickUpToDate.scripts).toEqual([]);
     expect(quickUpToDate.needsFrontend).toBe(false);
+    expect(quickUpToDate.needsServer).toBe(false);
   });
 });
 
 describe("launcher/core resolvePortCandidate", () => {
-  it("uses default port 4173 directly when free", async () => {
+  it("uses default port 3000 directly when free", async () => {
     const result = await resolvePortCandidate({
       preferredPort: DEFAULT_PORTS.quick,
       isExplicit: false,
@@ -189,16 +214,16 @@ describe("launcher/core resolvePortCandidate", () => {
     });
     expect(result).toEqual({
       ok: true,
-      port: 4173,
+      port: 3000,
       shifted: false,
-      originalPort: 4173,
+      originalPort: 3000,
     });
   });
 
   it("refuses to shift when explicit port is occupied", async () => {
     const probed: number[] = [];
     const result = await resolvePortCandidate({
-      preferredPort: 4234,
+      preferredPort: 3234,
       isExplicit: true,
       probePortFree: (port) => {
         probed.push(port);
@@ -207,50 +232,50 @@ describe("launcher/core resolvePortCandidate", () => {
       maxScan: 5,
     });
     expect(result.ok).toBe(false);
-    expect(probed).toEqual([4234]);
+    expect(probed).toEqual([3234]);
   });
 
   it("shifts to first free port in scan range when default port is occupied", async () => {
     const result = await resolvePortCandidate({
-      preferredPort: 4173,
+      preferredPort: 3000,
       isExplicit: false,
-      probePortFree: (port) => port === 4176,
+      probePortFree: (port) => port === 3003,
       maxScan: PORT_SCAN_LIMIT,
     });
     expect(result).toEqual({
       ok: true,
-      port: 4176,
+      port: 3003,
       shifted: true,
-      originalPort: 4173,
+      originalPort: 3000,
     });
   });
 
   it("returns error when entire scan range is occupied", async () => {
     const result = await resolvePortCandidate({
-      preferredPort: 4173,
+      preferredPort: 3000,
       isExplicit: false,
       probePortFree: () => false,
       maxScan: 3,
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toContain("4173");
-      expect(result.error).toContain("4176");
+      expect(result.error).toContain("3000");
+      expect(result.error).toContain("3003");
     }
   });
 
   it("falls back to default scan limit when maxScan is NaN", async () => {
     const result = await resolvePortCandidate({
-      preferredPort: 4173,
+      preferredPort: 3000,
       isExplicit: false,
-      probePortFree: (port) => port === 4175,
+      probePortFree: (port) => port === 3002,
       maxScan: Number.NaN,
     });
     expect(result).toEqual({
       ok: true,
-      port: 4175,
+      port: 3002,
       shifted: true,
-      originalPort: 4173,
+      originalPort: 3000,
     });
   });
 });
@@ -268,9 +293,9 @@ describe("launcher/core commands and formatting", () => {
   });
 
   it("builds safe browser commands and rejects unsafe URLs", () => {
-    expect(buildBrowserCommand("http://127.0.0.1:4173/", "win32")).toEqual({
+    expect(buildBrowserCommand("http://127.0.0.1:3000/", "win32")).toEqual({
       command: "cmd.exe",
-      args: ["/d", "/c", "start", "", "http://127.0.0.1:4173/"],
+      args: ["/d", "/c", "start", "", "http://127.0.0.1:3000/"],
     });
     expect(buildBrowserCommand("https://localhost:5173/", "darwin")).toEqual({
       command: "open",
@@ -284,28 +309,29 @@ describe("launcher/core commands and formatting", () => {
     const unsafeUrls = [
       "javascript:alert(1)",
       "file:///C:/Windows/System32/cmd.exe",
-      "http://127.0.0.1:4173/&calc",
-      "http://127.0.0.1:4173/|whoami",
-      "http://127.0.0.1:4173/;id",
-      'http://127.0.0.1:4173/"test',
-      "http://127.0.0.1:4173/'test",
-      "http://127.0.0.1:4173/`id`",
-      "http://127.0.0.1:4173/$HOME",
-      "http://127.0.0.1:4173/<script>",
-      "http://127.0.0.1:4173/\r\n",
-      "http://127.0.0.1:4173/with space",
-      "http://127.0.0.1:4173/%PATH%",
-      "http://127.0.0.1:4173/^test",
-      "http://127.0.0.1:4173/!var!",
-      "http://127.0.0.1:4173/(group)",
+      "http://127.0.0.1:3000/&calc",
+      "http://127.0.0.1:3000/|whoami",
+      "http://127.0.0.1:3000/;id",
+      'http://127.0.0.1:3000/"test',
+      "http://127.0.0.1:3000/'test",
+      "http://127.0.0.1:3000/`id`",
+      "http://127.0.0.1:3000/$HOME",
+      "http://127.0.0.1:3000/<script>",
+      "http://127.0.0.1:3000/\r\n",
+      "http://127.0.0.1:3000/with space",
+      "http://127.0.0.1:3000/%PATH%",
+      "http://127.0.0.1:3000/^test",
+      "http://127.0.0.1:3000/!var!",
+      "http://127.0.0.1:3000/(group)",
     ];
     for (const badUrl of unsafeUrls) {
       expect(() => buildBrowserCommand(badUrl, "win32")).toThrow();
     }
   });
 
-  it("formats local URL and help text", () => {
-    expect(formatLocalUrl(4173)).toBe("http://127.0.0.1:4173/");
+  it("formats local URL, health URL, and help text", () => {
+    expect(formatLocalUrl(3000)).toBe("http://127.0.0.1:3000/");
+    expect(formatHealthUrl(3000)).toBe("http://127.0.0.1:3000/health");
     expect(formatHelpText()).toContain("--dry-run");
     expect(formatHelpText()).toContain("3D");
   });
@@ -330,7 +356,7 @@ describe("launcher/runtime lightweight integration", () => {
     }
   });
 
-  it("computes latest mtime recursively and checks required dependencies including three", () => {
+  it("computes latest mtime recursively and checks required dependencies including vite, three, and ws", () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "snooker-launcher-"));
     tempDirs.push(root);
 
@@ -354,16 +380,20 @@ describe("launcher/runtime lightweight integration", () => {
     const depsMissingAll = checkDependencies(root);
     expect(depsMissingAll.ok).toBe(false);
     expect(depsMissingAll.missing).toContain("node_modules");
+    expect(depsMissingAll.missing).toContain("node_modules/vite/package.json");
     expect(depsMissingAll.missing).toContain("node_modules/three/package.json");
+    expect(depsMissingAll.missing).toContain("node_modules/ws/package.json");
 
     mkdirSync(path.join(root, "node_modules", "vite"), { recursive: true });
     writeFileSync(path.join(root, "node_modules", "vite", "package.json"), "{}");
-    const depsMissingThree = checkDependencies(root);
-    expect(depsMissingThree.ok).toBe(false);
-    expect(depsMissingThree.missing).toEqual(["node_modules/three/package.json"]);
-
     mkdirSync(path.join(root, "node_modules", "three"), { recursive: true });
     writeFileSync(path.join(root, "node_modules", "three", "package.json"), "{}");
+    const depsMissingWs = checkDependencies(root);
+    expect(depsMissingWs.ok).toBe(false);
+    expect(depsMissingWs.missing).toEqual(["node_modules/ws/package.json"]);
+
+    mkdirSync(path.join(root, "node_modules", "ws"), { recursive: true });
+    writeFileSync(path.join(root, "node_modules", "ws", "package.json"), "{}");
     expect(checkDependencies(root)).toEqual({ ok: true, missing: [] });
   });
 
@@ -392,7 +422,9 @@ describe("launcher/runtime lightweight integration", () => {
   });
 
   it("rejects explicit occupied ports and shifts non-explicit occupied ports", async () => {
-    const server = net.createServer();
+    const server = net.createServer((socket) => {
+      socket.destroy();
+    });
     servers.push(server);
 
     const port = await new Promise<number>((resolve, reject) => {
@@ -426,8 +458,54 @@ describe("launcher/runtime lightweight integration", () => {
     }
   });
 
-  it("waitForReady resolves on HTTP 200", async () => {
-    const server = http.createServer((_req, res) => {
+  it("probeSnookerHealth validates JSON { ok: true } and rejects non-health endpoints", async () => {
+    const okServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(okServer);
+
+    const okPort = await new Promise<number>((resolve, reject) => {
+      okServer.once("error", reject);
+      okServer.listen({ port: 0, host: "127.0.0.1" }, () => {
+        const addr = okServer.address();
+        if (addr && typeof addr === "object") resolve(addr.port);
+        else reject(new Error("Missing address"));
+      });
+    });
+
+    expect(await probeSnookerHealth(okPort)).toBe(true);
+
+    const badServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html>not health json</html>");
+    });
+    servers.push(badServer);
+
+    const badPort = await new Promise<number>((resolve, reject) => {
+      badServer.once("error", reject);
+      badServer.listen({ port: 0, host: "127.0.0.1" }, () => {
+        const addr = badServer.address();
+        if (addr && typeof addr === "object") resolve(addr.port);
+        else reject(new Error("Missing address"));
+      });
+    });
+
+    expect(await probeSnookerHealth(badPort)).toBe(false);
+  });
+
+  it("waitForReady resolves on HTTP 200 and health JSON", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/html" });
       res.end("ok");
     });
@@ -445,12 +523,22 @@ describe("launcher/runtime lightweight integration", () => {
       });
     });
 
-    const ready = await waitForReady({
-      url: formatLocalUrl(port),
-      intervalMs: 50,
-      timeoutMs: 2000,
-    });
-    expect(ready).toEqual({ ok: true });
+    expect(
+      await waitForReady({
+        url: formatLocalUrl(port),
+        intervalMs: 50,
+        timeoutMs: 2000,
+      }),
+    ).toEqual({ ok: true });
+
+    expect(
+      await waitForReady({
+        url: formatHealthUrl(port),
+        expectHealthJson: true,
+        intervalMs: 50,
+        timeoutMs: 2000,
+      }),
+    ).toEqual({ ok: true });
   });
 
   it("waitForReady fails fast when child process exits", async () => {
@@ -484,7 +572,7 @@ describe("launcher/runtime lightweight integration", () => {
     }
   });
 
-  it("waitForReady resolves on HTTP 200 with bodies larger than 64 KB", async () => {
+  it("waitForReady resolves on non-health HTTP 200 with bodies larger than 64 KB via res.resume()", async () => {
     const largeBody = "a".repeat(128 * 1024);
     const server = http.createServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/html" });
@@ -506,6 +594,7 @@ describe("launcher/runtime lightweight integration", () => {
 
     const ready = await waitForReady({
       url: formatLocalUrl(port),
+      expectHealthJson: false,
       intervalMs: 50,
       timeoutMs: 2000,
     });

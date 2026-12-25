@@ -5,6 +5,7 @@ import {
   DEFAULT_PORTS,
   PORT_SCAN_LIMIT,
   assessBuildPlan,
+  formatHealthUrl,
   formatHelpText,
   formatLocalUrl,
   parseCliArgs,
@@ -16,16 +17,16 @@ import {
   findAvailablePort,
   openBrowser,
   runNpmCommand,
+  spawnGameServer,
   spawnViteDev,
-  spawnVitePreview,
   waitForReady,
 } from "./runtime.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const MODE_LABELS = {
-  quick: "快速启动（按需构建并启动 Vite Preview）",
-  rebuild: "重新构建（强制重编静态产物并启动 Vite Preview）",
+  quick: "快速启动（按需构建并启动本机/局域网服务）",
+  rebuild: "重新构建（强制重编前端与服务端）",
   dev: "开发模式（Vite 前端热更新）",
 };
 
@@ -101,13 +102,17 @@ async function promptModeMenu(rl, snapshot) {
     snapshot.frontendArtifactMtimeMs,
     snapshot.frontendLatestInputMtimeMs,
   );
+  const serverStatus = formatArtifactStatus(
+    snapshot.serverArtifactMtimeMs,
+    snapshot.serverLatestInputMtimeMs,
+  );
 
   console.log("");
   console.log("=== 3D 硬核斯诺克模拟器 - 一键启动 ===");
-  console.log(`构建状态：dist/index.html ${frontendStatus}`);
+  console.log(`构建状态：前端 ${frontendStatus} | 服务端 ${serverStatus}`);
   console.log("请选择启动方式：");
-  console.log("  [1] 快速启动（默认，按需构建并启动 Vite Preview）");
-  console.log("  [2] 重新构建并启动（强制重编静态产物）");
+  console.log("  [1] 快速启动（默认，按需构建并启动本机/局域网服务）");
+  console.log("  [2] 重新构建并启动（强制重编前端与服务端）");
   console.log("  [3] 开发模式（启动 Vite 前端热更新）");
   console.log("  [0] 退出");
 
@@ -231,14 +236,25 @@ async function main() {
 
     if (!portResult.ok) {
       console.error(`[错误] ${portResult.error}`);
+      if (portResult.existingGameServer) {
+        console.error(
+          `[提示] 检测到 ${formatLocalUrl(preferredPort)} 似乎已有 3D 斯诺克游戏服务在运行，您可以直接打开该地址。`,
+        );
+      }
       return 1;
     }
 
     const port = portResult.port;
     const localUrl = formatLocalUrl(port);
+    const healthUrl = formatHealthUrl(port);
 
     if (portResult.shifted) {
       console.log(`[提示] 默认端口 ${preferredPort} 已被占用，已自动顺延至 ${port}。`);
+      if (portResult.existingGameServer) {
+        console.log(
+          `[提示] 原端口 ${preferredPort} 似乎已有 3D 斯诺克游戏服务在运行，您也可以直接访问 ${formatLocalUrl(preferredPort)}。`,
+        );
+      }
     }
 
     if (options.dryRun) {
@@ -246,7 +262,7 @@ async function main() {
       console.log(`启动模式：${mode} - ${MODE_LABELS[mode]}`);
       console.log(`依赖检查：${depCheck.ok ? "通过" : `缺失 (${depCheck.missing.join("、")})`}`);
       console.log(
-        `构建状态：dist/index.html ${formatArtifactStatus(snapshot.frontendArtifactMtimeMs, snapshot.frontendLatestInputMtimeMs)}`,
+        `构建状态：前端 ${formatArtifactStatus(snapshot.frontendArtifactMtimeMs, snapshot.frontendLatestInputMtimeMs)} | 服务端 ${formatArtifactStatus(snapshot.serverArtifactMtimeMs, snapshot.serverLatestInputMtimeMs)}`,
       );
       console.log(
         `构建步骤：${buildPlan.scripts.length > 0 ? buildPlan.scripts.join(" -> ") : "无需构建"}`,
@@ -259,7 +275,7 @@ async function main() {
       );
       console.log(`访问地址：${localUrl}`);
       console.log(`自动打开浏览器：${options.noBrowser ? "否（--no-browser）" : "是"}`);
-      console.log(`服务启动方式：${mode === "dev" ? "Vite 开发服务" : "Vite Preview 静态服务"}`);
+      console.log(`服务启动方式：${mode === "dev" ? "Vite 开发服务" : "Node 服务端 (dist-server/index.mjs)"}`);
       return 0;
     }
 
@@ -281,7 +297,7 @@ async function main() {
     const child =
       mode === "dev"
         ? spawnViteDev(PROJECT_ROOT, port)
-        : spawnVitePreview(PROJECT_ROOT, port);
+        : spawnGameServer(PROJECT_ROOT, port);
 
     let childAlive = true;
     let shuttingDown = false;
@@ -316,8 +332,10 @@ async function main() {
     process.on("SIGTERM", handleSignal);
 
     try {
+      const readyUrl = mode === "dev" ? localUrl : healthUrl;
       const readyResult = await waitForReady({
-        url: localUrl,
+        url: readyUrl,
+        expectHealthJson: mode !== "dev",
         isChildAlive: () => childAlive,
         intervalMs: 200,
         timeoutMs: 30000,
@@ -334,17 +352,15 @@ async function main() {
         return 1;
       }
 
-      if (shuttingDown) {
-        await exitPromise;
-        return 0;
-      }
-
       console.log("");
       console.log(`服务已就绪：${localUrl}`);
+      if (mode !== "dev") {
+        console.log(`健康检查：${healthUrl}`);
+      }
       console.log("按 Ctrl+C 可停止服务。");
       console.log("");
 
-      if (!options.noBrowser && !shuttingDown) {
+      if (!options.noBrowser) {
         openBrowser(localUrl);
       }
 

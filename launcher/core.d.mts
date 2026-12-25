@@ -4,6 +4,7 @@ export type MenuChoice = LaunchMode | "exit";
 export declare const DEFAULT_PORTS: Readonly<Record<LaunchMode, number>>;
 export declare const PORT_SCAN_LIMIT: number;
 export declare const FRONTEND_INPUT_PATHS: readonly string[];
+export declare const SERVER_INPUT_PATHS: readonly string[];
 
 export interface ParsedCliOptions {
   readonly mode: LaunchMode | null;
@@ -21,11 +22,14 @@ export type ParseCliArgsResult =
 export interface BuildSnapshot {
   readonly frontendArtifactMtimeMs: number | null;
   readonly frontendLatestInputMtimeMs: number | null;
+  readonly serverArtifactMtimeMs: number | null;
+  readonly serverLatestInputMtimeMs: number | null;
 }
 
 export interface BuildPlan {
   readonly scripts: string[];
   readonly needsFrontend: boolean;
+  readonly needsServer: boolean;
   readonly reasons: string[];
 }
 
@@ -83,4 +87,5 @@ export declare function buildBrowserCommand(
 ): CommandSpec;
 
 export declare function formatLocalUrl(port: number): string;
+export declare function formatHealthUrl(port: number): string;
 export declare function formatHelpText(): string;

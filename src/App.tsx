@@ -6,13 +6,20 @@ import {
   type SessionAdapter,
   type UnifiedSessionView,
 } from "./app/sessionAdapter";
+import type {
+  OnlineShotStartEvent,
+  OnlineStepReplayResult,
+} from "./app/onlineBridge";
+import { useOnlineMatch } from "./app/useOnlineMatch";
 import { createSnookerSoundEngine, type SnookerSoundEngine } from "./audio/soundEngine";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { CueTipControl } from "./components/CueTipControl";
 import { MatchCornerScoreboards, MatchTopScoreBar } from "./components/MatchScoreHud";
 import { MatchSetupModal } from "./components/MatchSetupModal";
 import { MatchSummaryModal } from "./components/MatchSummaryModal";
+import { OnlineLobbyModal } from "./components/OnlineLobbyModal";
 import { ShortcutsHelpModal } from "./components/ShortcutsHelpModal";
+import { computeAimPreview as computeCoreAimPreview } from "./core/aimPreview";
 import { DEFAULT_PHYSICS_CONFIG, STANDARD_TABLE_DIMENSIONS } from "./core/config";
 import { ESCAPE_DRILLS, getEscapeDrillById, isEscapeDrillId } from "./core/escapeDrills";
 import { buildTableGeometry, type TableGeometry } from "./core/pockets";
@@ -21,6 +28,7 @@ import {
   ballKindLabelZh,
   COLOR_LABELS_ZH,
   COLOR_ORDER_ASC,
+  evaluateCueBallPlacement,
   findLegalTablePlacement,
   isBallLegalOn,
 } from "./core/rules";
@@ -113,6 +121,7 @@ interface ResetTurnOptions {
   readonly recomputeAim?: boolean;
   readonly resetDropState?: boolean;
   readonly resetShotControls?: boolean;
+  readonly updateLocalViewState?: boolean;
 }
 
 interface ReplayUiState {
@@ -256,6 +265,23 @@ function getDynamicHint(
       ? "快进模拟中（3x）· 松开 F 恢复常速"
       : "球体运行中 · 按住 F 3x 快进 · 1/2/3 切换机位";
   }
+  if (view.isOnline && !view.isMyTurn) {
+    if (view.phase === "FRAME_OVER") {
+      return "本局已结束 · 请在战报弹窗点击就绪等待对手";
+    }
+    if (view.phase === "MATCH_OVER") {
+      return "整场比赛已结束 · 请在终场战报选择再来一场或离开房间";
+    }
+    const actorName =
+      view.match?.players[view.activeActorSeat ?? view.match.activeSeat]?.name ?? "对手";
+    if (view.phase === "PLACING_CUE_BALL") {
+      return `观战中 · 等待 ${actorName} 在 D 区放置母球（可自由切换 1/2/3 机位）`;
+    }
+    if (view.phase === "FOUL_DECISION") {
+      return `观战中 · 等待 ${actorName} 进行犯规决策`;
+    }
+    return `观战中 · ${actorName} 正在瞄准（可自由切换 1/2/3 机位、V 俯视小窗、R 慢放上一杆）`;
+  }
   if (view.phase === "PLACING_CUE_BALL") {
     if (view.isMatch && view.match) {
       const actor = view.match.players[view.activeActorSeat ?? view.match.activeSeat];
@@ -377,9 +403,27 @@ export function App() {
   });
   const helpOpenRef = useRef<boolean>(false);
   const setupOpenRef = useRef<boolean>(false);
+  const lobbyOpenRef = useRef<boolean>(false);
   const confirmActionRef = useRef<ConfirmActionKind>(null);
   const fullModalOpenRef = useRef<boolean>(false);
   const turnToastTimerRef = useRef<number | null>(null);
+  const spectateAngleRef = useRef<number | null>(null);
+  const onlineBridgeRef = useRef<ReturnType<typeof useOnlineMatch>["bridge"] | null>(null);
+  const onlineExitReplayRef = useRef<() => void>(() => {});
+  const onlineResetTurnControlsRef = useRef<
+    (nextView: UnifiedSessionView, options?: ResetTurnOptions) => void
+  >(() => {});
+  const onlineRefreshAimGuideRef = useRef<() => void>(() => {});
+  const onlineCloseLobbyRef = useRef<() => void>(() => {});
+  const onlineSyncCameraUiRef = useRef<() => void>(() => {});
+  const onlineClearReplayRecordRef = useRef<() => void>(() => {});
+  const onlineClearTurnToastRef = useRef<() => void>(() => {});
+  const onlineShowTurnSwitchToastRef = useRef<(name: string) => void>(() => {});
+  const onlineUnlockAudioRef = useRef<() => void>(() => {});
+  const onlineOnShotStartedRef = useRef<(event: OnlineShotStartEvent) => void>(() => {});
+  const onlineOnAbortThrustRef = useRef<() => void>(() => {});
+  const onlineOnReplaySettledRef = useRef<(result: OnlineStepReplayResult) => void>(() => {});
+  const onlineOnFatalSessionErrorRef = useRef<(code: string, message: string) => void>(() => {});
 
   const [aimState, setAimState] = useState<AimState>(() => ({
     angleRad: 0,
@@ -430,16 +474,92 @@ export function App() {
   const [fastForwarding, setFastForwarding] = useState<boolean>(false);
   const [showOutcomeToast, setShowOutcomeToast] = useState<boolean>(false);
   const [turnToastText, setTurnToastText] = useState<string | null>(null);
+  const [onlineNotice, setOnlineNotice] = useState<string | null>(null);
   const [isPointerLocked, setIsPointerLocked] = useState<boolean>(false);
   const [cueClearanceUi, setCueClearanceUi] =
     useState<CueClearanceUiState>(DEFAULT_CUE_CLEARANCE_UI);
   const cueClearanceUiRef = useRef<CueClearanceUiState>(DEFAULT_CUE_CLEARANCE_UI);
 
+  const online = useOnlineMatch(view.practiceGuideline, {
+    onShotStarted: (event) => {
+      onlineOnShotStartedRef.current(event);
+    },
+    onAbortThrust: () => {
+      onlineOnAbortThrustRef.current();
+    },
+    onRoomApplied: (room, meta) => {
+      const bridge = onlineBridgeRef.current;
+      if (!bridge) return;
+      const nextView = bridge.getUnifiedView(adapterRef.current!.getView().practiceGuideline);
+      if (!nextView) return;
+      if (meta.frameChanged || meta.conceded) {
+        onlineExitReplayRef.current();
+        cueRendererRef.current?.cancelAnimation();
+        strikeThrustingRef.current = false;
+        setStrikeThrusting(false);
+        guidelineRef.current?.invalidateTrailCache();
+        onlineClearReplayRecordRef.current();
+        onlineClearTurnToastRef.current();
+        setShowOutcomeToast(false);
+        setOnlineNotice(null);
+        cameraControllerRef.current?.notifyShotSettled();
+        spectateAngleRef.current = null;
+        onlineResetTurnControlsRef.current(nextView, {
+          recomputeAim: nextView.phase === "AIMING",
+          resetDropState: meta.frameChanged,
+          updateLocalViewState: false,
+        });
+        onlineSyncCameraUiRef.current();
+        return;
+      }
+      if (room.status === "playing") {
+        setOnlineNotice(null);
+        viewRef.current = nextView;
+        if (guidelineLevelRef.current !== nextView.guidelineLevel) {
+          guidelineLevelRef.current = nextView.guidelineLevel;
+        }
+        ballRendererRef.current?.sync(nextView.balls, 0);
+        if (meta.resetAim) {
+          exitPointerLockRef.current?.();
+          cancelPointerSessionRef.current?.();
+          ghostRef.current = null;
+          if (nextView.phase === "AIMING" && nextView.isMyTurn) {
+            const aim = aimControllerRef.current;
+            if (aim) {
+              aim.resetAfterShot();
+              aim.forceSetAngle(computeInitialAimAngle(nextView));
+              setAimState(aim.getState());
+            }
+          }
+          spectateAngleRef.current = null;
+        }
+        onlineRefreshAimGuideRef.current();
+      }
+    },
+    onReplaySettled: (result) => {
+      onlineOnReplaySettledRef.current(result);
+    },
+    onFatalSessionError: (code, message) => {
+      onlineOnFatalSessionErrorRef.current(code, message);
+    },
+  });
+  onlineBridgeRef.current = online.bridge;
+  lobbyOpenRef.current = online.isLobbyOpen || online.waitingRoom !== null;
+
+  const effectiveView = online.activeView ?? view;
+  const effectiveGuidelineLevel = effectiveView.isOnline
+    ? effectiveView.guidelineLevel
+    : guidelineLevel;
+  guidelineLevelRef.current = effectiveGuidelineLevel;
+  viewRef.current = effectiveView;
+
   fullModalOpenRef.current =
     setupOpen ||
+    online.isLobbyOpen ||
+    online.waitingRoom !== null ||
     confirmAction !== null ||
     helpOpen ||
-    (view.isMatch && view.isFrameEnded && !isReplayActive);
+    (effectiveView.isMatch && effectiveView.isFrameEnded && !isReplayActive);
 
   const clearTurnToast = useCallback((): void => {
     if (turnToastTimerRef.current !== null) {
@@ -520,17 +640,148 @@ export function App() {
     const guideline = guidelineRef.current;
     const cueRenderer = cueRendererRef.current;
     const adapter = adapterRef.current;
+    const geometry = geometryRef.current;
     const curView = viewRef.current;
     const aim = aimControllerRef.current;
     if (!guideline || !cueRenderer || !adapter || !curView || !aim) {
       return;
     }
 
-    const curAim = aim.getState();
+    const thrusting = strikeThrustingRef.current || cueRenderer.isThrusting();
     const cueBall = getCueBall(curView.balls);
+    const isSpectatingOnline = curView.isOnline && !curView.isMyTurn;
+    const onlineBridge = onlineBridgeRef.current;
+
+    if (isSpectatingOnline && onlineBridge) {
+      const oppAim = onlineBridge.getOpponentAim();
+      const oppPlace = onlineBridge.getOpponentPlacement();
+      const isOppAiming =
+        curView.phase === "AIMING" &&
+        cueBall !== null &&
+        !cueBall.potted &&
+        oppAim !== null;
+      const isOppPlacing =
+        curView.phase === "PLACING_CUE_BALL" && oppPlace !== null;
+
+      let spectateGhost: GhostPlacementState | null = null;
+      if (isOppPlacing && oppPlace) {
+        const preview = evaluateCueBallPlacement(
+          oppPlace.x,
+          oppPlace.y,
+          curView.balls,
+          curView.table,
+        );
+        spectateGhost = {
+          ballId: 0,
+          coreX: preview.x,
+          coreY: preview.y,
+          isValid: preview.isValid,
+          visible: true,
+        };
+      }
+
+      if (isOppAiming && cueBall && oppAim) {
+        const renderAngle = spectateAngleRef.current ?? oppAim.angleRad;
+        spectateAngleRef.current = renderAngle;
+        const oppLockState = oppAim.isLocked ? "locked" : "unlocked";
+        const pullbackMeters = computePullbackMeters(oppAim.power, oppLockState);
+        const clearance = computeCueClearance({
+          cueBall,
+          aimAngleRad: renderAngle,
+          balls: curView.balls,
+          table: curView.table,
+          tipOffset: oppAim.tipOffset,
+          maxTipOffsetRatio: curView.physics.maxTipOffsetRatio,
+          pullbackMeters,
+        });
+        const preview = geometry
+          ? computeCoreAimPreview(
+              curView.balls.map((b) => ({ ...b, quat: { ...b.quat } })),
+              renderAngle,
+              curView.table,
+              geometry,
+            )
+          : null;
+        syncAimDistanceUi(
+          preview && preview.hit.kind === "ball" ? preview.travelDistance : null,
+        );
+        guideline.update({
+          level: curView.guidelineLevel,
+          competitive: true,
+          phase: curView.phase,
+          activePreset: null,
+          cuePlacementArea: curView.cuePlacementArea,
+          balls: curView.balls,
+          cueBall,
+          aimAngleRad: renderAngle,
+          power: oppAim.power,
+          tipOffset: clearance.clampedTipOffset,
+          lockState: oppLockState,
+          aimPreview: preview,
+          lastShotTrail: curView.lastShotTrail,
+          showShotTrail: showShotTrailRef.current,
+          shotCount: curView.shotCount,
+          isDraggingBall: false,
+          isThrusting: thrusting,
+          ghostPlacement: null,
+        });
+        if (!cueRenderer.isAnimatingStrike()) {
+          const maxOffsetMeters =
+            curView.table.ballRadius * curView.physics.maxTipOffsetRatio;
+          const yTipMeters =
+            curView.table.ballRadius + clearance.clampedTipOffset.y * maxOffsetMeters;
+          cueRenderer.setAimPose({
+            cueBallX: cueBall.x,
+            cueBallY: cueBall.y,
+            aimAngleRad: renderAngle,
+            power: oppAim.power,
+            tipOffset: clearance.clampedTipOffset,
+            lockState: oppLockState,
+            elevationRad: clearance.elevationRad,
+            yTipMeters,
+          });
+        }
+        syncCueClearanceUi({
+          minTipY: clearance.minTipY,
+          elevationDeg: clearance.elevationDeg,
+          blockedBy: clearance.blockedBy,
+        });
+        return;
+      }
+
+      // Opponent is placing or idle/deciding
+      spectateAngleRef.current = null;
+      syncAimDistanceUi(null);
+      syncCueClearanceUi(DEFAULT_CUE_CLEARANCE_UI);
+      guideline.update({
+        level: curView.guidelineLevel,
+        competitive: true,
+        phase: curView.phase,
+        activePreset: null,
+        cuePlacementArea: curView.cuePlacementArea,
+        balls: curView.balls,
+        cueBall,
+        aimAngleRad: 0,
+        power: 0,
+        tipOffset: { x: 0, y: 0 },
+        lockState: "unlocked",
+        aimPreview: null,
+        lastShotTrail: curView.lastShotTrail,
+        showShotTrail: showShotTrailRef.current,
+        shotCount: curView.shotCount,
+        isDraggingBall: false,
+        isThrusting: thrusting,
+        ghostPlacement: spectateGhost,
+      });
+      if (!cueRenderer.isAnimatingStrike()) {
+        cueRenderer.setAimPose(null);
+      }
+      return;
+    }
+
+    const curAim = aim.getState();
     const isAimingCue =
       curView.phase === "AIMING" && cueBall !== null && !cueBall.potted;
-    const thrusting = strikeThrustingRef.current || cueRenderer.isThrusting();
     let effectiveTipOffset = curAim.tipOffset;
     let cueElevationRad = 1.8 * (Math.PI / 180);
 
@@ -565,7 +816,16 @@ export function App() {
     }
 
     const preview =
-      isAimingCue && cueBall ? adapter.computeAimPreview(curAim.angleRad) : null;
+      isAimingCue && cueBall
+        ? curView.isOnline && geometry
+          ? computeCoreAimPreview(
+              curView.balls.map((b) => ({ ...b, quat: { ...b.quat } })),
+              curAim.angleRad,
+              curView.table,
+              geometry,
+            )
+          : adapter.computeAimPreview(curAim.angleRad)
+        : null;
 
     syncAimDistanceUi(
       preview && preview.hit.kind === "ball" ? preview.travelDistance : null,
@@ -641,6 +901,7 @@ export function App() {
         recomputeAim = true,
         resetDropState = false,
         resetShotControls = true,
+        updateLocalViewState = true,
       } = options;
       exitPointerLockRef.current?.();
       cancelPointerSessionRef.current?.();
@@ -663,10 +924,14 @@ export function App() {
       }
 
       viewRef.current = nextView;
-      setView(nextView);
-      if (guidelineLevelRef.current !== nextView.guidelineLevel) {
+      if (updateLocalViewState) {
+        setView(nextView);
+        if (guidelineLevelRef.current !== nextView.guidelineLevel) {
+          guidelineLevelRef.current = nextView.guidelineLevel;
+          setGuidelineLevel(nextView.guidelineLevel);
+        }
+      } else {
         guidelineLevelRef.current = nextView.guidelineLevel;
-        setGuidelineLevel(nextView.guidelineLevel);
       }
       syncAimUi();
       refreshAimGuide();
@@ -727,6 +992,21 @@ export function App() {
         : undefined,
     );
     if (!strikeInput) {
+      return;
+    }
+
+    // Online authoritative mode: ONLY send strike packet; never jumpstart local animation or physics!
+    if (curView.isOnline) {
+      const bridge = onlineBridgeRef.current;
+      if (!bridge) {
+        return;
+      }
+      unlockAudio();
+      cancelPointerSessionRef.current?.();
+      exitPointerLockRef.current?.();
+      clearTurnToast();
+      setShowOutcomeToast(false);
+      bridge.sendStrike({ ...strikeInput, elevationRad: 0 });
       return;
     }
 
@@ -1050,6 +1330,43 @@ export function App() {
     [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio],
   );
 
+  const sendOnlineAimSync = useCallback((force = false): void => {
+    const curView = viewRef.current;
+    const bridge = onlineBridgeRef.current;
+    const aim = aimControllerRef.current;
+    if (!curView.isOnline || !curView.isMyTurn || !bridge || !aim) {
+      return;
+    }
+    if (curView.phase !== "AIMING" || strikeThrustingRef.current) {
+      return;
+    }
+    const curAim = aim.getState();
+    bridge.sendAimSync(
+      curAim.angleRad,
+      curAim.power,
+      curAim.lockState === "locked",
+      curAim.tipOffset,
+      0,
+      force,
+    );
+  }, []);
+
+  const handleOpenOnlineLobby = useCallback((): void => {
+    if (strikeThrustingRef.current || isReplayActiveRef.current) {
+      return;
+    }
+    unlockAudio();
+    exitPointerLockRef.current?.();
+    cancelPointerSessionRef.current?.();
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    helpOpenRef.current = false;
+    setHelpOpen(false);
+    setupOpenRef.current = false;
+    setSetupOpen(false);
+    online.openLobby("create", "");
+  }, [online, unlockAudio]);
+
   const handleExitToPractice = useCallback((): void => {
     const adapter = adapterRef.current;
     const cam = cameraControllerRef.current;
@@ -1063,6 +1380,12 @@ export function App() {
     drawerOpenRef.current = false;
     setDrawerOpen(false);
     cueRendererRef.current?.cancelAnimation();
+    strikeThrustingRef.current = false;
+    setStrikeThrusting(false);
+    spectateAngleRef.current = null;
+    if (onlineBridgeRef.current?.isActive()) {
+      online.leaveRoom();
+    }
     guidelineRef.current?.invalidateTrailCache();
     clearReplayRecord();
     clearTurnToast();
@@ -1074,7 +1397,7 @@ export function App() {
     cam.notifyShotSettled();
     resetTurnControls(nextView, { recomputeAim: true, resetDropState: true });
     syncCameraUi();
-  }, [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio]);
+  }, [clearReplayRecord, clearTurnToast, exitReplay, online, resetTurnControls, syncCameraUi, unlockAudio]);
 
   const handleRequestExitMatch = useCallback((): void => {
     const curView = viewRef.current;
@@ -1107,6 +1430,10 @@ export function App() {
       return;
     }
     if (kind === "concede") {
+      if (viewRef.current.isOnline) {
+        onlineBridgeRef.current?.sendConcedeFrame();
+        return;
+      }
       const adapter = adapterRef.current;
       const cam = cameraControllerRef.current;
       if (!adapter || !cam) {
@@ -1131,6 +1458,11 @@ export function App() {
   }, []);
 
   const handleStartNextFrame = useCallback((): void => {
+    if (viewRef.current.isOnline) {
+      unlockAudio();
+      onlineBridgeRef.current?.sendReadyNextFrame();
+      return;
+    }
     const adapter = adapterRef.current;
     const cam = cameraControllerRef.current;
     if (!adapter || !cam) {
@@ -1152,6 +1484,11 @@ export function App() {
   }, [clearReplayRecord, clearTurnToast, exitReplay, resetTurnControls, syncCameraUi, unlockAudio]);
 
   const handleRematch = useCallback((): void => {
+    if (viewRef.current.isOnline) {
+      unlockAudio();
+      onlineBridgeRef.current?.sendRequestRematch();
+      return;
+    }
     const adapter = adapterRef.current;
     const cam = cameraControllerRef.current;
     if (!adapter || !cam) {
@@ -1188,6 +1525,7 @@ export function App() {
         !fullModalOpenRef.current &&
         nextMode === "cue-line" &&
         curView.phase === "AIMING" &&
+        (!curView.isOnline || curView.isMyTurn) &&
         !strikeThrustingRef.current &&
         aim?.getState().lockState === "unlocked"
       ) {
@@ -1319,6 +1657,10 @@ export function App() {
       if (strikeThrustingRef.current) {
         return;
       }
+      const curView = viewRef.current;
+      if (curView.isOnline && !curView.isMyTurn) {
+        return;
+      }
       const aim = aimControllerRef.current;
       if (!aim) {
         return;
@@ -1327,13 +1669,18 @@ export function App() {
       aim.setTipOffset(next);
       syncAimUi();
       refreshAimGuide();
+      sendOnlineAimSync();
     },
-    [refreshAimGuide, syncAimUi, unlockAudio],
+    [refreshAimGuide, sendOnlineAimSync, syncAimUi, unlockAudio],
   );
 
   const handlePowerSliderChange = useCallback(
     (nextPower: number): void => {
       if (strikeThrustingRef.current) {
+        return;
+      }
+      const curView = viewRef.current;
+      if (curView.isOnline && !curView.isMyTurn) {
         return;
       }
       const aim = aimControllerRef.current;
@@ -1344,12 +1691,16 @@ export function App() {
       aim.setPower(nextPower);
       syncAimUi();
       refreshAimGuide();
+      sendOnlineAimSync();
     },
-    [refreshAimGuide, syncAimUi, unlockAudio],
+    [refreshAimGuide, sendOnlineAimSync, syncAimUi, unlockAudio],
   );
 
   const handleSetGuidelineLevel = useCallback(
     (nextLevel: GuidelineLevel): void => {
+      if (viewRef.current.isOnline) {
+        return;
+      }
       const adapter = adapterRef.current;
       if (!adapter) {
         return;
@@ -1369,6 +1720,9 @@ export function App() {
   );
 
   const handleCycleGuidelineLevel = useCallback((): void => {
+    if (viewRef.current.isOnline) {
+      return;
+    }
     const adapter = adapterRef.current;
     if (!adapter) {
       return;
@@ -1464,6 +1818,11 @@ export function App() {
       if (strikeThrustingRef.current) {
         return;
       }
+      const curView = viewRef.current;
+      if (curView.isOnline) {
+        onlineBridgeRef.current?.sendNominateColor(color);
+        return;
+      }
       const adapter = adapterRef.current;
       if (!adapter) {
         return;
@@ -1478,6 +1837,11 @@ export function App() {
   const handleNominateFreeBall = useCallback(
     (ballId: number): void => {
       if (strikeThrustingRef.current) {
+        return;
+      }
+      const curView = viewRef.current;
+      if (curView.isOnline) {
+        onlineBridgeRef.current?.sendNominateFreeBall(ballId);
         return;
       }
       const adapter = adapterRef.current;
@@ -1520,6 +1884,11 @@ export function App() {
       if (isReplayActiveRef.current) {
         return;
       }
+      const curView = viewRef.current;
+      if (curView.isOnline) {
+        onlineBridgeRef.current?.sendFoulDecision(action);
+        return;
+      }
       const adapter = adapterRef.current;
       if (!adapter) {
         return;
@@ -1539,6 +1908,219 @@ export function App() {
     },
     [clearReplayRecord, clearTurnToast, resetTurnControls],
   );
+
+  // Sync live callbacks into refs so useOnlineMatch stays thin and stale-free
+  onlineExitReplayRef.current = exitReplay;
+  onlineResetTurnControlsRef.current = resetTurnControls;
+  onlineRefreshAimGuideRef.current = refreshAimGuide;
+  onlineCloseLobbyRef.current = online.closeLobby;
+
+  useEffect(() => {
+    if (effectiveView.isOnline && !effectiveView.isMyTurn) {
+      onlineRefreshAimGuideRef.current();
+    }
+  }, [
+    effectiveView.isMyTurn,
+    effectiveView.isOnline,
+    online.state.opponentAim,
+    online.state.opponentPlacement,
+  ]);
+  onlineSyncCameraUiRef.current = syncCameraUi;
+  onlineClearReplayRecordRef.current = clearReplayRecord;
+  onlineClearTurnToastRef.current = clearTurnToast;
+  onlineShowTurnSwitchToastRef.current = showTurnSwitchToast;
+  onlineUnlockAudioRef.current = unlockAudio;
+
+  onlineOnAbortThrustRef.current = () => {
+    cueRendererRef.current?.cancelAnimation();
+    strikeThrustingRef.current = false;
+    setStrikeThrusting(false);
+    onlineExitReplayRef.current();
+    spectateAngleRef.current = null;
+  };
+
+  onlineOnFatalSessionErrorRef.current = (_code, message) => {
+    cueRendererRef.current?.cancelAnimation();
+    strikeThrustingRef.current = false;
+    setStrikeThrusting(false);
+    onlineExitReplayRef.current();
+    cancelPointerSessionRef.current?.();
+    exitPointerLockRef.current?.();
+    confirmActionRef.current = null;
+    setConfirmAction(null);
+    spectateAngleRef.current = null;
+    onlineClearReplayRecordRef.current();
+    onlineClearTurnToastRef.current();
+    setShowOutcomeToast(false);
+    fastForwardRef.current = false;
+    setFastForwarding(false);
+    guidelineRef.current?.invalidateTrailCache();
+    cameraControllerRef.current?.notifyShotSettled();
+    const adapter = adapterRef.current;
+    if (adapter) {
+      onlineResetTurnControlsRef.current(adapter.getView(), {
+        recomputeAim: true,
+        resetDropState: true,
+        updateLocalViewState: true,
+      });
+    }
+    onlineSyncCameraUiRef.current();
+    setOnlineNotice(
+      message
+        ? `联机房间已失效或重连超时，已返回单人练球（${message}）`
+        : "联机房间已失效或重连超时，已返回单人练球。",
+    );
+  };
+
+  onlineOnShotStartedRef.current = (event: OnlineShotStartEvent) => {
+    const cueRenderer = cueRendererRef.current;
+    const bridge = onlineBridgeRef.current;
+    if (!cueRenderer || !bridge) {
+      return;
+    }
+    onlineUnlockAudioRef.current();
+    onlineExitReplayRef.current();
+    cancelPointerSessionRef.current?.();
+    exitPointerLockRef.current?.();
+    onlineClearTurnToastRef.current();
+    setShowOutcomeToast(false);
+    setOnlineNotice(null);
+    ghostRef.current = null;
+    spectateAngleRef.current = null;
+
+    const finalizeImmediateFallback = () => {
+      const impact = bridge.confirmImpact(event.shotSeq, event.epoch);
+      if (!impact) {
+        return;
+      }
+      if (impact.replayRecord) {
+        lastReplayRecordRef.current = impact.replayRecord;
+        setHasReplayRecord(true);
+      }
+      if (impact.events.length > 0) {
+        soundEngineRef.current?.playEvents(impact.events);
+      }
+      cameraControllerRef.current?.notifyShotStarted(event.shot.angleRad);
+      guidelineRef.current?.invalidateTrailCache();
+      const liveView = bridge.getUnifiedView(
+        adapterRef.current!.getView().practiceGuideline,
+      );
+      if (liveView) {
+        viewRef.current = liveView;
+      }
+      onlineRefreshAimGuideRef.current();
+      onlineSyncCameraUiRef.current();
+    };
+
+    const preBalls = event.preShotSnapshot.balls;
+    const cueBall = getCueBall(preBalls);
+    if (!cueBall || cueBall.potted) {
+      finalizeImmediateFallback();
+      return;
+    }
+
+    ballRendererRef.current?.sync(preBalls, 0);
+    const tipOffset = event.shot.tipOffset ?? { x: 0, y: 0 };
+    const clearance = computeCueClearance({
+      cueBall,
+      aimAngleRad: event.shot.angleRad,
+      balls: preBalls,
+      table: event.preShotSnapshot.table,
+      tipOffset,
+      maxTipOffsetRatio: event.preShotSnapshot.physics.maxTipOffsetRatio,
+      pullbackMeters: computePullbackMeters(event.shot.power, "locked"),
+    });
+    const maxOffsetMeters =
+      event.preShotSnapshot.table.ballRadius *
+      event.preShotSnapshot.physics.maxTipOffsetRatio;
+    const frozenPose: CueStrikePose = {
+      cueBallX: cueBall.x,
+      cueBallY: cueBall.y,
+      aimAngleRad: event.shot.angleRad,
+      power: event.shot.power,
+      tipOffset: clearance.clampedTipOffset,
+      lockState: "locked",
+      elevationRad: clearance.elevationRad,
+      yTipMeters:
+        event.preShotSnapshot.table.ballRadius +
+        clearance.clampedTipOffset.y * maxOffsetMeters,
+    };
+
+    const started = cueRenderer.startStrike(frozenPose, () => {
+      strikeThrustingRef.current = false;
+      setStrikeThrusting(false);
+      const liveBridge = onlineBridgeRef.current;
+      if (!liveBridge) {
+        return;
+      }
+      const impact = liveBridge.confirmImpact(event.shotSeq, event.epoch);
+      if (!impact) {
+        return;
+      }
+      if (impact.replayRecord) {
+        lastReplayRecordRef.current = impact.replayRecord;
+        setHasReplayRecord(true);
+      }
+      if (impact.events.length > 0) {
+        soundEngineRef.current?.playEvents(impact.events);
+      }
+      cameraControllerRef.current?.notifyShotStarted(event.shot.angleRad);
+      guidelineRef.current?.invalidateTrailCache();
+      const liveView = liveBridge.getUnifiedView(
+        adapterRef.current!.getView().practiceGuideline,
+      );
+      if (liveView) {
+        viewRef.current = liveView;
+      }
+      onlineRefreshAimGuideRef.current();
+      onlineSyncCameraUiRef.current();
+    });
+
+    if (started) {
+      strikeThrustingRef.current = true;
+      setStrikeThrusting(true);
+      onlineRefreshAimGuideRef.current();
+    } else {
+      finalizeImmediateFallback();
+    }
+  };
+
+  onlineOnReplaySettledRef.current = (result: OnlineStepReplayResult) => {
+    const bridge = onlineBridgeRef.current;
+    const cam = cameraControllerRef.current;
+    const aim = aimControllerRef.current;
+    if (!bridge || !cam || !aim) {
+      return;
+    }
+    cam.notifyShotSettled();
+    const nextView = bridge.getUnifiedView(
+      adapterRef.current!.getView().practiceGuideline,
+    );
+    if (!nextView) {
+      return;
+    }
+    viewRef.current = nextView;
+    ballRendererRef.current?.sync(nextView.balls, 0);
+    aim.resetAfterShot();
+    if (nextView.phase === "AIMING" && nextView.isMyTurn) {
+      aim.forceSetAngle(computeInitialAimAngle(nextView));
+    } else {
+      exitPointerLockRef.current?.();
+      cancelPointerSessionRef.current?.();
+    }
+    setAimState(aim.getState());
+    setRailClearanceActive(cam.getState().railClearanceActive);
+
+    if (result.isCleanTurnSwitch && nextView.match) {
+      setShowOutcomeToast(false);
+      onlineShowTurnSwitchToastRef.current(
+        nextView.match.players[nextView.match.activeSeat].name,
+      );
+    } else {
+      setShowOutcomeToast(nextView.lastOutcome !== null);
+    }
+    onlineRefreshAimGuideRef.current();
+  };
 
   const handleReturnPottedBall = useCallback(
     (ballId: number): void => {
@@ -1723,6 +2305,7 @@ export function App() {
       if (
         cam.getMode() !== "cue-line" ||
         curView.phase !== "AIMING" ||
+        (curView.isOnline && !curView.isMyTurn) ||
         aim.getState().lockState !== "unlocked"
       ) {
         return;
@@ -1813,7 +2396,9 @@ export function App() {
       if (!hit) {
         return;
       }
-      const preview = adapter.previewCueBallPlacement(hit.coreX, hit.coreY);
+      const preview = curView.isOnline
+        ? evaluateCueBallPlacement(hit.coreX, hit.coreY, curView.balls, table)
+        : adapter.previewCueBallPlacement(hit.coreX, hit.coreY);
       ghostRef.current = {
         ballId: 0,
         coreX: preview.x,
@@ -1821,6 +2406,9 @@ export function App() {
         isValid: preview.isValid,
         visible: true,
       };
+      if (curView.isOnline && curView.isMyTurn) {
+        onlineBridgeRef.current?.sendPlacementSync(preview.x, preview.y);
+      }
       refreshAimGuide();
     };
 
@@ -1849,8 +2437,9 @@ export function App() {
 
       const mode = cam.getMode();
 
-      // Replay mode: allow free orbit / eye-height drags without ever touching SessionAdapter or Pointer Lock
-      if (isReplayActiveRef.current) {
+      // Replay mode OR online spectating: allow free orbit / eye-height drags without touching session or Pointer Lock
+      const isSpectatingOnline = curView.isOnline && !curView.isMyTurn;
+      if (isReplayActiveRef.current || isSpectatingOnline) {
         pointerSessionRef.current = {
           pointerId: event.pointerId,
           button: event.button,
@@ -1888,6 +2477,7 @@ export function App() {
         aim.lock();
         syncAimUi();
         refreshAimGuide();
+        sendOnlineAimSync(true);
         exitCanvasPointerLock();
         return;
       }
@@ -1897,14 +2487,28 @@ export function App() {
         const rect = canvas.getBoundingClientRect();
         const ndc = clientPointToNdc(event.clientX, event.clientY, rect);
         const hit = raycastTablePlane(ndc, sceneManager.camera, table);
-        if (hit && adapter.placeCueBall(hit.coreX, hit.coreY)) {
-          ghostRef.current = null;
-          const nextView = adapter.getView();
-          ballRenderer.sync(nextView.balls, 0);
-          commitView(nextView, true);
-          syncCameraUi();
-          if (nextView.phase === "AIMING" && cam.getMode() === "cue-line") {
-            requestCanvasPointerLock();
+        if (hit) {
+          if (curView.isOnline) {
+            const preview = evaluateCueBallPlacement(
+              hit.coreX,
+              hit.coreY,
+              curView.balls,
+              table,
+            );
+            if (preview.isValid) {
+              onlineBridgeRef.current?.sendPlaceCueBall(preview.x, preview.y);
+            }
+            return;
+          }
+          if (adapter.placeCueBall(hit.coreX, hit.coreY)) {
+            ghostRef.current = null;
+            const nextView = adapter.getView();
+            ballRenderer.sync(nextView.balls, 0);
+            commitView(nextView, true);
+            syncCameraUi();
+            if (nextView.phase === "AIMING" && cam.getMode() === "cue-line") {
+              requestCanvasPointerLock();
+            }
           }
         }
         return;
@@ -2002,6 +2606,7 @@ export function App() {
         pointerLockedRef.current &&
         cam.getMode() === "cue-line" &&
         curView.phase === "AIMING" &&
+        (!curView.isOnline || curView.isMyTurn) &&
         aim.getState().lockState === "unlocked"
       ) {
         if (pointerLockSkipEventsRef.current > 0) {
@@ -2055,6 +2660,7 @@ export function App() {
               cam.applyToCamera(sceneManager.camera);
             }
             refreshAimGuide();
+            sendOnlineAimSync();
           }
         }
         return;
@@ -2063,6 +2669,9 @@ export function App() {
       // Hover behavior when no button is held down
       if (!p) {
         if (isReplayActiveRef.current || fullModalOpenRef.current) {
+          return;
+        }
+        if (curView.isOnline && !curView.isMyTurn) {
           return;
         }
         if (curView.canPlaceCueBall) {
@@ -2089,6 +2698,7 @@ export function App() {
             const hit = raycastTablePlane(ndc, sceneManager.camera, table);
             if (hit && aim.aimAtCorePoint(cue, { x: hit.coreX, y: hit.coreY }, event.shiftKey)) {
               refreshAimGuide();
+              sendOnlineAimSync();
             }
           }
         }
@@ -2191,6 +2801,7 @@ export function App() {
         if (aim.adjustPowerByDrag(totalDy, p.startPower)) {
           syncAimUi();
           refreshAimGuide();
+          sendOnlineAimSync();
         }
       }
     };
@@ -2260,7 +2871,7 @@ export function App() {
       }
 
       // Short click handling
-      if (curView.phase !== "AIMING") {
+      if (curView.phase !== "AIMING" || (curView.isOnline && !curView.isMyTurn)) {
         return;
       }
 
@@ -2269,6 +2880,7 @@ export function App() {
           aim.unlock();
           syncAimUi();
           refreshAimGuide();
+          sendOnlineAimSync(true);
           if (cameraControllerRef.current?.getMode() === "cue-line") {
             requestCanvasPointerLock();
           }
@@ -2289,6 +2901,7 @@ export function App() {
           aim.lock();
           syncAimUi();
           refreshAimGuide();
+          sendOnlineAimSync(true);
         } else {
           performStrike();
         }
@@ -2335,6 +2948,11 @@ export function App() {
           setSetupOpen(false);
           return;
         }
+        if (lobbyOpenRef.current && !onlineBridgeRef.current?.isWaiting()) {
+          event.preventDefault();
+          onlineCloseLobbyRef.current();
+          return;
+        }
       }
 
       if (isEditableTarget(event.target)) {
@@ -2353,8 +2971,12 @@ export function App() {
         return;
       }
 
-      // While confirm or setup modal is open, block all remaining game shortcuts
-      if (confirmActionRef.current !== null || setupOpenRef.current) {
+      // While confirm, setup, or online lobby modal is open, block all remaining game shortcuts
+      if (
+        confirmActionRef.current !== null ||
+        setupOpenRef.current ||
+        lobbyOpenRef.current
+      ) {
         return;
       }
 
@@ -2426,6 +3048,7 @@ export function App() {
         aim.unlock();
         syncAimUi();
         refreshAimGuide();
+        sendOnlineAimSync(true);
         return;
       }
 
@@ -2508,7 +3131,7 @@ export function App() {
         return;
       }
 
-      if (curView.phase !== "AIMING") {
+      if (curView.phase !== "AIMING" || (curView.isOnline && !curView.isMyTurn)) {
         return;
       }
 
@@ -2521,6 +3144,7 @@ export function App() {
         event.preventDefault();
         if (aim.adjustAngleByKey(-1, event.shiftKey)) {
           refreshAimGuide();
+          sendOnlineAimSync();
         }
         return;
       }
@@ -2528,6 +3152,7 @@ export function App() {
         event.preventDefault();
         if (aim.adjustAngleByKey(1, event.shiftKey)) {
           refreshAimGuide();
+          sendOnlineAimSync();
         }
         return;
       }
@@ -2536,6 +3161,7 @@ export function App() {
         if (aim.adjustPowerByKey(1, event.shiftKey)) {
           syncAimUi();
           refreshAimGuide();
+          sendOnlineAimSync();
         }
         return;
       }
@@ -2544,6 +3170,7 @@ export function App() {
         if (aim.adjustPowerByKey(-1, event.shiftKey)) {
           syncAimUi();
           refreshAimGuide();
+          sendOnlineAimSync();
         }
         return;
       }
@@ -2636,9 +3263,59 @@ export function App() {
       }
 
       const curView = viewRef.current;
-      const wasSimulating = curView.phase === "SIMULATING";
       // Advance 3D cue strike animation first so thrust completion triggers impact cleanly
       cueRenderer.update(dtSeconds);
+
+      const onlineBridge = onlineBridgeRef.current;
+      if (curView.isOnline && onlineBridge && onlineBridge.isReplaying()) {
+        const timeScale = fastForwardRef.current ? FAST_FORWARD_SCALE : 1;
+        const stepRes = onlineBridge.stepReplay(dtSeconds, timeScale);
+        if (stepRes) {
+          if (stepRes.events.length > 0) {
+            soundEngine.playEvents(stepRes.events);
+          }
+          ballRenderer.sync(
+            stepRes.visualSnapshot.balls,
+            Math.min(dtSeconds, 0.05) * timeScale,
+          );
+          const replayCue = getCueBall(stepRes.visualSnapshot.balls);
+          cameraController.update(dtSeconds, {
+            cueBallCore: replayCue,
+            aimAngleRad: aimController.getState().angleRad,
+            table,
+            phase: stepRes.finished ? viewRef.current.phase : "SIMULATING",
+          });
+          cameraController.applyToCamera(sceneManager.camera);
+          const railFlagNow = cameraController.getState().railClearanceActive;
+          if (railFlagNow !== lastRailFlag) {
+            lastRailFlag = railFlagNow;
+            setRailClearanceActive(railFlagNow);
+          }
+          return;
+        }
+      }
+
+      if (curView.isOnline && onlineBridge && !curView.isMyTurn && curView.phase === "AIMING") {
+        const oppAim = onlineBridge.getOpponentAim();
+        if (oppAim) {
+          const prev = spectateAngleRef.current;
+          if (prev === null) {
+            spectateAngleRef.current = oppAim.angleRad;
+            refreshAimGuide();
+          } else {
+            let delta = oppAim.angleRad - prev;
+            while (delta > Math.PI) delta -= Math.PI * 2;
+            while (delta < -Math.PI) delta += Math.PI * 2;
+            if (Math.abs(delta) > 1e-4) {
+              const alpha = 1 - Math.exp(-16 * Math.min(dtSeconds, 0.05));
+              spectateAngleRef.current = prev + delta * alpha;
+              refreshAimGuide();
+            }
+          }
+        }
+      }
+
+      const wasSimulating = !curView.isOnline && curView.phase === "SIMULATING";
 
       if (wasSimulating) {
         const prevActorSeat = curView.activeActorSeat;
@@ -2702,9 +3379,16 @@ export function App() {
 
       const activeView = viewRef.current;
       const cueBall = getCueBall(activeView.balls);
+      const cameraAimAngle =
+        activeView.isOnline &&
+        !activeView.isMyTurn &&
+        activeView.phase === "AIMING" &&
+        spectateAngleRef.current !== null
+          ? spectateAngleRef.current
+          : aimController.getState().angleRad;
       cameraController.update(dtSeconds, {
         cueBallCore: cueBall,
-        aimAngleRad: aimController.getState().angleRad,
+        aimAngleRad: cameraAimAngle,
         table,
         phase: activeView.phase,
       });
@@ -2788,22 +3472,23 @@ export function App() {
     handleUndo,
     performStrike,
     refreshAimGuide,
+    sendOnlineAimSync,
     showTurnSwitchToast,
     syncAimUi,
     syncCameraUi,
     unlockAudio,
   ]);
 
-  const { phase, activePreset, match, practiceRules } = view;
+  const { phase, activePreset, match, practiceRules } = effectiveView;
   const activeEscapeDrill =
     activePreset !== null && isEscapeDrillId(activePreset)
       ? getEscapeDrillById(activePreset)
       : undefined;
   const ballOnView = describeBallOn(
-    view.ballOn,
-    view.nominatedColor,
-    view.isFreeBallActive,
-    view.isRespottedBlack,
+    effectiveView.ballOn,
+    effectiveView.nominatedColor,
+    effectiveView.isFreeBallActive,
+    effectiveView.isRespottedBlack,
   );
   const scoreDiff = practiceRules
     ? practiceRules.frameScore - practiceRules.opponentScore
@@ -2813,37 +3498,59 @@ export function App() {
     practiceRules.mode === "rule-break" &&
     phase !== "FRAME_OVER" &&
     Math.abs(scoreDiff) > practiceRules.remainingPoints;
-  const pottedBalls = view.balls.filter((b) => b.potted);
+  const pottedBalls = effectiveView.balls.filter((b) => b.potted);
   const availableColors = COLOR_ORDER_ASC.filter((color) =>
-    view.balls.some((b) => b.kind === color && !b.potted),
+    effectiveView.balls.some((b) => b.kind === color && !b.potted),
   );
-  const eligibleFreeBalls = view.isFreeBallActive
-    ? view.balls.filter(
-        (b) => !b.potted && b.kind !== "cue" && !isBallLegalOn(b, view.ballOn),
+  const eligibleFreeBalls = effectiveView.isFreeBallActive
+    ? effectiveView.balls.filter(
+        (b) => !b.potted && b.kind !== "cue" && !isBallLegalOn(b, effectiveView.ballOn),
       )
     : [];
-  const needFreeBallPick = view.needsFreeBallPick;
-  const showManualColorBar = view.needsColorNomination;
-  const guidelineOptions = view.isMatch
+  const needFreeBallPick = effectiveView.needsFreeBallPick;
+  const showManualColorBar = effectiveView.needsColorNomination;
+  const isSpectatingOnline = effectiveView.isOnline && !effectiveView.isMyTurn;
+  const onlineRoom = online.state.room;
+  const onlineTopMeta =
+    effectiveView.isOnline && onlineRoom
+      ? {
+          roomCode: onlineRoom.roomCode,
+          connectionState: online.connectionState,
+          lockedGuidelineLevel: onlineRoom.settings.guidelineLevel,
+        }
+      : null;
+  const onlineMySeat = effectiveView.mySeat;
+  const onlineOppSeat = onlineMySeat === 0 ? 1 : onlineMySeat === 1 ? 0 : null;
+  const onlineSummaryState =
+    effectiveView.isOnline && onlineRoom && onlineMySeat !== null && onlineOppSeat !== null
+      ? {
+          myReady: Boolean(onlineRoom.seats[onlineMySeat]?.readyForNext),
+          opponentReady: Boolean(onlineRoom.seats[onlineOppSeat]?.readyForNext),
+          opponentName: onlineRoom.seats[onlineOppSeat]?.name ?? "对手",
+          opponentConnected: Boolean(onlineRoom.seats[onlineOppSeat]?.connected),
+          opponentLeftRoom: Boolean(onlineRoom.seats[onlineOppSeat]?.leftRoom),
+        }
+      : null;
+  const guidelineOptions = effectiveView.isMatch
     ? MATCH_GUIDELINE_LEVEL_OPTIONS
     : GUIDELINE_LEVEL_OPTIONS;
-  const guidelinePolicy = resolveGuidelinePolicy(guidelineLevel, {
-    competitive: view.isMatch,
+  const guidelinePolicy = resolveGuidelinePolicy(effectiveGuidelineLevel, {
+    competitive: effectiveView.isMatch,
   });
   const stunGuide = resolveStunGuideForLevel({
-    level: guidelineLevel,
-    competitive: view.isMatch,
+    level: effectiveGuidelineLevel,
+    competitive: effectiveView.isMatch,
     phase,
     awaitingFreeBall: needFreeBallPick,
     isDraggingBall,
     isThrusting: strikeThrusting,
     targetDistanceMeters: aimDistanceMeters,
     power: aimState.power,
-    table: view.table,
-    physics: view.physics,
+    table: effectiveView.table,
+    physics: effectiveView.physics,
   });
   const hintText = getDynamicHint(
-    view,
+    effectiveView,
     cameraMode,
     aimState.lockState,
     fastForwarding,
@@ -2858,20 +3565,20 @@ export function App() {
   const eyeCm = Math.round(eyeHeightMeters * 100);
   const powerPct = Math.round(aimState.power * 100);
   const matchFoulPending =
-    view.isMatch && match !== null ? match.pendingFoulDecision : null;
+    effectiveView.isMatch && match !== null ? match.pendingFoulDecision : null;
   const lastMatchConfigForModal =
     adapterRef.current!.getLastMatchConfig();
   const isSummaryModalOpen =
-    view.isMatch && match !== null && view.isFrameEnded && !isReplayActive && !setupOpen;
+    effectiveView.isMatch && match !== null && effectiveView.isFrameEnded && !isReplayActive && !setupOpen;
   const showRespottedBlackBanner =
     !isReplayActive &&
-    view.isMatch &&
+    effectiveView.isMatch &&
     match !== null &&
-    view.isRespottedBlack &&
-    !view.isFrameEnded &&
-    !view.foulDecisionRequired;
+    effectiveView.isRespottedBlack &&
+    !effectiveView.isFrameEnded &&
+    !effectiveView.foulDecisionRequired;
   const currentBreakForToast =
-    view.isMatch && match !== null
+    effectiveView.isMatch && match !== null
       ? match.players[match.activeSeat].currentBreak
       : (practiceRules?.currentBreak ?? 0);
 
@@ -2896,12 +3603,12 @@ export function App() {
                 return next;
               })
             }
-            title={view.isMatch ? "展开/收起视角与画质设置" : "展开/收起训练与视角设置"}
+            title={effectiveView.isMatch ? "展开/收起视角与画质设置" : "展开/收起训练与视角设置"}
           >
             {drawerOpen ? "收起菜单" : "菜单"}
           </button>
 
-          {!view.isMatch ? (
+          {!effectiveView.isMatch ? (
             <>
               <button
                 type="button"
@@ -2912,19 +3619,28 @@ export function App() {
               >
                 本地双人
               </button>
+              <button
+                type="button"
+                className="hud-btn is-online-btn"
+                disabled={strikeThrusting || isReplayActive}
+                onClick={handleOpenOnlineLobby}
+                title="创建或加入局域网 / 在线双人联机房间"
+              >
+                局域网联机
+              </button>
 
               <button
                 type="button"
-                className={`mode-badge ${view.practiceMode === "free-table" ? "is-free" : ""}`}
+                className={`mode-badge ${effectiveView.practiceMode === "free-table" ? "is-free" : ""}`}
                 disabled={strikeThrusting || isReplayActive}
                 onClick={() =>
                   handleSetMode(
-                    view.practiceMode === "rule-break" ? "free-table" : "rule-break",
+                    effectiveView.practiceMode === "rule-break" ? "free-table" : "rule-break",
                   )
                 }
                 title="点击切换规则清台 / 自由摆球"
               >
-                {view.practiceMode === "rule-break" ? "规则清台" : "自由摆球"}
+                {effectiveView.practiceMode === "rule-break" ? "规则清台" : "自由摆球"}
               </button>
 
               {activePreset !== null && (
@@ -2937,20 +3653,21 @@ export function App() {
               )}
             </>
           ) : (
-            <span className="mode-badge">
-              本地双人 · 第 {match?.frameNumber ?? 1} 局
+            <span className={`mode-badge ${effectiveView.isOnline ? "is-online" : ""}`}>
+              {effectiveView.isOnline ? "联机双人" : "本地双人"} · 第 {match?.frameNumber ?? 1} 局
             </span>
           )}
         </div>
 
         <div className="hud-top-center">
-          {view.isMatch && match !== null ? (
+          {effectiveView.isMatch && match !== null ? (
             <MatchTopScoreBar
               phase={phase}
               match={match}
-              activeActorSeat={view.activeActorSeat}
+              activeActorSeat={effectiveView.activeActorSeat}
               ballOnText={ballOnView.text}
               ballOnDotClass={ballOnView.dotClass}
+              onlineMeta={onlineTopMeta}
             />
           ) : practiceRules !== null && practiceRules.mode === "rule-break" ? (
             <>
@@ -2998,14 +3715,14 @@ export function App() {
             {isReplayActive ? "退出回放" : "回放 (R)"}
           </button>
 
-          {view.isMatch ? (
+          {effectiveView.isMatch ? (
             <>
               <button
                 type="button"
                 className="hud-btn is-amber"
-                disabled={!view.canConcede || strikeThrusting || isReplayActive}
+                disabled={!effectiveView.canConcede || strikeThrusting || isReplayActive}
                 onClick={handleRequestConcede}
-                title="当前行动方认输本局"
+                title={effectiveView.isOnline ? "认输本局（仅限己方回合）" : "当前行动方认输本局"}
               >
                 认输
               </button>
@@ -3014,9 +3731,9 @@ export function App() {
                 className="hud-btn"
                 disabled={strikeThrusting || isReplayActive}
                 onClick={handleRequestExitMatch}
-                title="返回单人练球"
+                title={effectiveView.isOnline ? "离开联机房间并返回单人练球" : "返回单人练球"}
               >
-                返回练球
+                {effectiveView.isOnline ? "离开房间" : "返回练球"}
               </button>
             </>
           ) : (
@@ -3024,11 +3741,11 @@ export function App() {
               <button
                 type="button"
                 className="hud-btn"
-                disabled={!view.canUndo || strikeThrusting || isReplayActive}
+                disabled={!effectiveView.canUndo || strikeThrusting || isReplayActive}
                 onClick={handleUndo}
                 title="悔杆（Z / Ctrl+Z）"
               >
-                悔杆{view.undoDepth > 0 ? ` (${view.undoDepth})` : ""}
+                悔杆{effectiveView.undoDepth > 0 ? ` (${effectiveView.undoDepth})` : ""}
               </button>
               <button
                 type="button"
@@ -3064,14 +3781,14 @@ export function App() {
 
       {/* Left collapsible drawer (collapsed by default) */}
       {drawerOpen && !isReplayActive && (
-        <aside className="hud-drawer" aria-label={view.isMatch ? "对局设置" : "训练与设置"}>
-          {!view.isMatch && (
+        <aside className="hud-drawer" aria-label={effectiveView.isMatch ? "对局设置" : "训练与设置"}>
+          {!effectiveView.isMatch && (
             <section className="drawer-section">
               <h2 className="drawer-heading">模式</h2>
               <div className="seg-row">
                 <button
                   type="button"
-                  className={`hud-btn ${view.practiceMode === "rule-break" ? "is-active" : ""}`}
+                  className={`hud-btn ${effectiveView.practiceMode === "rule-break" ? "is-active" : ""}`}
                   disabled={strikeThrusting}
                   onClick={() => handleSetMode("rule-break")}
                 >
@@ -3079,7 +3796,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  className={`hud-btn ${view.practiceMode === "free-table" ? "is-active" : ""}`}
+                  className={`hud-btn ${effectiveView.practiceMode === "free-table" ? "is-active" : ""}`}
                   disabled={strikeThrusting}
                   onClick={() => handleSetMode("free-table")}
                 >
@@ -3093,31 +3810,44 @@ export function App() {
                 >
                   本地双人对战
                 </button>
+                <button
+                  type="button"
+                  className="hud-btn is-online-btn"
+                  disabled={strikeThrusting}
+                  onClick={handleOpenOnlineLobby}
+                >
+                  局域网联机
+                </button>
               </div>
             </section>
           )}
 
           <section className="drawer-section">
             <h2 className="drawer-heading">
-              辅助线档位（G 循环切换）
+              {effectiveView.isOnline ? "辅助线档位（房间已锁定）" : "辅助线档位（G 循环切换）"}
             </h2>
-            <div className={view.isMatch ? "drawer-grid-3" : "drawer-grid"}>
+            <div className={effectiveView.isMatch ? "drawer-grid-3" : "drawer-grid"}>
               {guidelineOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
-                  className={`hud-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
+                  className={`hud-btn ${effectiveGuidelineLevel === opt.value ? "is-active" : ""}`}
+                  disabled={effectiveView.isOnline}
                   onClick={() => handleSetGuidelineLevel(opt.value)}
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
-            {view.isMatch && (
+            {effectiveView.isOnline ? (
+              <p className="drawer-note">
+                联机房间已统一锁定辅助线档位，双方使用完全一致的瞄准辅助标准。
+              </p>
+            ) : effectiveView.isMatch ? (
               <p className="drawer-note">
                 双人竞技已关闭新手预测曲线、定杆提示、自由摆球与悔杆。
               </p>
-            )}
+            ) : null}
           </section>
 
           <section className="drawer-section">
@@ -3140,7 +3870,7 @@ export function App() {
             </div>
           </section>
 
-          {!view.isMatch && (
+          {!effectiveView.isMatch && (
             <>
               <section className="drawer-section">
                 <h2 className="drawer-heading">练习阵型</h2>
@@ -3302,7 +4032,7 @@ export function App() {
       {/* Top-right live overhead PiP during shot simulation */}
       {phase === "SIMULATING" && showShotPip && !isReplayActive && (
         <aside
-          className={`shot-pip-card ${view.isMatch ? "is-match-pip" : ""}`}
+          className={`shot-pip-card ${effectiveView.isMatch ? "is-match-pip" : ""}`}
           aria-label="实时俯视小窗"
         >
           <div className="shot-pip-head">
@@ -3314,6 +4044,31 @@ export function App() {
       )}
 
       {/* Contextual floating overlays */}
+      {(() => {
+        const bannerText =
+          onlineNotice ??
+          (!online.isLobbyOpen && !online.waitingRoom ? online.state.errorText : null);
+        if (!bannerText) {
+          return null;
+        }
+        return (
+          <div className="online-error-banner" role="alert">
+            <span>{bannerText}</span>
+            <button
+              type="button"
+              className="online-error-dismiss"
+              aria-label="关闭错误提示"
+              onClick={() => {
+                setOnlineNotice(null);
+                onlineBridgeRef.current?.clearError();
+              }}
+            >
+              ×
+            </button>
+          </div>
+        );
+      })()}
+
       {showRespottedBlackBanner && match !== null && (
         <div className="respotted-black-banner" role="status">
           <span className="ball-dot black" />
@@ -3334,8 +4089,8 @@ export function App() {
             <button
               key={color}
               type="button"
-              className={`chip-btn ${view.nominatedColor === color ? "is-active" : ""}`}
-              disabled={strikeThrusting}
+              className={`chip-btn ${effectiveView.nominatedColor === color ? "is-active" : ""}`}
+              disabled={strikeThrusting || isSpectatingOnline}
               onClick={() => handleNominateColor(color)}
             >
               <span className={`ball-dot ${color}`} />
@@ -3345,7 +4100,11 @@ export function App() {
         </div>
       )}
 
-      {!isReplayActive && view.isCompetitive && phase === "AIMING" && view.isFreeBallActive && (
+      {!isReplayActive &&
+        effectiveView.isCompetitive &&
+        effectiveView.isMyTurn &&
+        phase === "AIMING" &&
+        effectiveView.isFreeBallActive && (
         <div className={`overlay-bar ${needFreeBallPick ? "is-emerald" : ""}`}>
           <span className="overlay-label">
             {needFreeBallPick ? "自由球 · 请指定目标球：" : "自由球已指定："}
@@ -3354,7 +4113,7 @@ export function App() {
             <button
               key={ball.id}
               type="button"
-              className={`chip-btn ${view.freeBallBallId === ball.id ? "is-active" : ""}`}
+              className={`chip-btn ${effectiveView.freeBallBallId === ball.id ? "is-active" : ""}`}
               disabled={strikeThrusting}
               onClick={() => handleNominateFreeBall(ball.id)}
             >
@@ -3367,9 +4126,9 @@ export function App() {
         </div>
       )}
 
-      {/* Local Match 4-option foul decision card */}
+      {/* Match 4-option foul decision card (only interactive for decision seat) */}
       {!isReplayActive &&
-        view.isMatch &&
+        effectiveView.isMatch &&
         match !== null &&
         phase === "FOUL_DECISION" &&
         matchFoulPending !== null && (
@@ -3379,53 +4138,59 @@ export function App() {
                 {match.players[matchFoulPending.offenderSeat].name} 犯规 · 由{" "}
                 {match.players[matchFoulPending.decisionSeat].name} 决策
               </span>
-              {view.lastOutcome && (
-                <span className="foul-pts">+{view.lastOutcome.foulPoints} 分</span>
+              {effectiveView.lastOutcome && (
+                <span className="foul-pts">+{effectiveView.lastOutcome.foulPoints} 分</span>
               )}
             </div>
-            {view.lastOutcome && view.lastOutcome.foulReasons.length > 0 && (
+            {effectiveView.lastOutcome && effectiveView.lastOutcome.foulReasons.length > 0 && (
               <ul className="foul-reasons">
-                {view.lastOutcome.foulReasons.map((reason, idx) => (
+                {effectiveView.lastOutcome.foulReasons.map((reason, idx) => (
                   <li key={idx}>{reason}</li>
                 ))}
               </ul>
             )}
-            <div className="foul-actions">
-              <button
-                type="button"
-                className="hud-btn hud-btn-primary"
-                onClick={() => handleResolveMatchFoul("take-turn")}
-              >
-                {matchFoulPending.nextPhaseOnContinue === "PLACING_CUE_BALL"
-                  ? "自己接手打（D区摆球）"
-                  : "自己接手打"}
-              </button>
-              <button
-                type="button"
-                className="hud-btn"
-                onClick={() => handleResolveMatchFoul("play-again")}
-              >
-                让对方重打
-              </button>
-              <button
-                type="button"
-                className="hud-btn is-amber"
-                disabled={!matchFoulPending.canCallMiss}
-                onClick={() => handleResolveMatchFoul("miss")}
-              >
-                复位重打 Miss
-              </button>
-              {matchFoulPending.canTakeFreeBall && (
+            {effectiveView.isMyTurn ? (
+              <div className="foul-actions">
                 <button
                   type="button"
-                  className="hud-btn is-emerald-btn"
-                  onClick={() => handleResolveMatchFoul("free-ball")}
+                  className="hud-btn hud-btn-primary"
+                  onClick={() => handleResolveMatchFoul("take-turn")}
                 >
-                  启用自由球
+                  {matchFoulPending.nextPhaseOnContinue === "PLACING_CUE_BALL"
+                    ? "自己接手打（D区摆球）"
+                    : "自己接手打"}
                 </button>
-              )}
-            </div>
-            {!matchFoulPending.canCallMiss && (
+                <button
+                  type="button"
+                  className="hud-btn"
+                  onClick={() => handleResolveMatchFoul("play-again")}
+                >
+                  让对方重打
+                </button>
+                <button
+                  type="button"
+                  className="hud-btn is-amber"
+                  disabled={!matchFoulPending.canCallMiss}
+                  onClick={() => handleResolveMatchFoul("miss")}
+                >
+                  复位重打 Miss
+                </button>
+                {matchFoulPending.canTakeFreeBall && (
+                  <button
+                    type="button"
+                    className="hud-btn is-emerald-btn"
+                    onClick={() => handleResolveMatchFoul("free-ball")}
+                  >
+                    启用自由球
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="foul-wait-note">
+                等待 {match.players[matchFoulPending.decisionSeat].name} 选择犯规处置方式…
+              </p>
+            )}
+            {effectiveView.isMyTurn && !matchFoulPending.canCallMiss && (
               <p className="foul-miss-note">
                 {match.snookers.isRequired
                   ? "当前已超分 / 需做斯诺克，依据 WPBSA 规则禁止判 Miss。"
@@ -3437,19 +4202,19 @@ export function App() {
 
       {/* Single-player practice foul decision card */}
       {!isReplayActive &&
-        !view.isMatch &&
+        !effectiveView.isMatch &&
         phase === "FOUL_DECISION" &&
-        view.practiceFoulDecision !== null && (
+        effectiveView.practiceFoulDecision !== null && (
           <div className="foul-card" role="dialog" aria-label="犯规决策">
             <div className="foul-card-head">
               <span className="foul-title">犯规判罚</span>
-              {view.lastOutcome && (
-                <span className="foul-pts">+{view.lastOutcome.foulPoints} 分</span>
+              {effectiveView.lastOutcome && (
+                <span className="foul-pts">+{effectiveView.lastOutcome.foulPoints} 分</span>
               )}
             </div>
-            {view.lastOutcome && view.lastOutcome.foulReasons.length > 0 && (
+            {effectiveView.lastOutcome && effectiveView.lastOutcome.foulReasons.length > 0 && (
               <ul className="foul-reasons">
-                {view.lastOutcome.foulReasons.map((reason, idx) => (
+                {effectiveView.lastOutcome.foulReasons.map((reason, idx) => (
                   <li key={idx}>{reason}</li>
                 ))}
               </ul>
@@ -3462,7 +4227,7 @@ export function App() {
               >
                 继续击球
               </button>
-              {view.practiceFoulDecision.canCallMiss && (
+              {effectiveView.practiceFoulDecision.canCallMiss && (
                 <button
                   type="button"
                   className="hud-btn is-amber"
@@ -3471,7 +4236,7 @@ export function App() {
                   判 Miss 重打
                 </button>
               )}
-              {view.practiceFoulDecision.canTakeFreeBall && (
+              {effectiveView.practiceFoulDecision.canTakeFreeBall && (
                 <button
                   type="button"
                   className="hud-btn is-emerald-btn"
@@ -3484,7 +4249,7 @@ export function App() {
           </div>
         )}
 
-      {!isReplayActive && !view.isMatch && phase === "FRAME_OVER" && practiceRules !== null && (
+      {!isReplayActive && !effectiveView.isMatch && phase === "FRAME_OVER" && practiceRules !== null && (
         <div className="frame-over-bar">
           <span>
             本局结束 · 比分 {practiceRules.frameScore} : {practiceRules.opponentScore} · 最高单杆{" "}
@@ -3513,28 +4278,30 @@ export function App() {
         turnToastText === null &&
         showOutcomeToast &&
         phase === "AIMING" &&
-        view.lastOutcome !== null &&
-        (view.lastOutcome.isFoul || view.lastOutcome.pointsScored > 0) && (
+        effectiveView.lastOutcome !== null &&
+        (effectiveView.lastOutcome.isFoul || effectiveView.lastOutcome.pointsScored > 0) && (
           <div
-            className={`outcome-toast ${view.lastOutcome.isFoul ? "is-foul" : "is-score"} ${showRespottedBlackBanner ? "is-below-banner" : ""}`}
+            className={`outcome-toast ${effectiveView.lastOutcome.isFoul ? "is-foul" : "is-score"} ${showRespottedBlackBanner ? "is-below-banner" : ""}`}
           >
-            {view.lastOutcome.isFoul
-              ? `犯规 +${view.lastOutcome.foulPoints}：${view.lastOutcome.foulReasons[0] ?? "犯规"}`
-              : `得分 +${view.lastOutcome.pointsScored} · 单杆 ${currentBreakForToast}`}
+            {effectiveView.lastOutcome.isFoul
+              ? `犯规 +${effectiveView.lastOutcome.foulPoints}：${effectiveView.lastOutcome.foulReasons[0] ?? "犯规"}`
+              : `得分 +${effectiveView.lastOutcome.pointsScored} · 单杆 ${currentBreakForToast}`}
           </div>
         )}
 
-      {/* Local match large top-left & top-right corner scoreboards */}
-      {!isReplayActive && view.isMatch && match !== null && (
+      {/* Match large top-left & top-right corner scoreboards */}
+      {!isReplayActive && effectiveView.isMatch && match !== null && (
         <MatchCornerScoreboards
           phase={phase}
           match={match}
-          activeActorSeat={view.activeActorSeat}
+          activeActorSeat={effectiveView.activeActorSeat}
+          mySeat={effectiveView.mySeat}
+          seatSummaries={onlineRoom?.seats ?? null}
         />
       )}
 
       {/* Free-table pocket tray (bottom-left, practice free-table only) */}
-      {!isReplayActive && !view.isMatch && view.practiceMode === "free-table" && pottedBalls.length > 0 && (
+      {!isReplayActive && !effectiveView.isMatch && effectiveView.practiceMode === "free-table" && pottedBalls.length > 0 && (
         <div className="pocket-tray" aria-label="落袋球托盘">
           <span className="tray-label">落袋球（点击放回）：</span>
           <div className="tray-list">
@@ -3666,14 +4433,22 @@ export function App() {
                 <button
                   key={opt.value}
                   type="button"
-                  className={`guideline-pill-btn ${guidelineLevel === opt.value ? "is-active" : ""}`}
+                  className={`guideline-pill-btn ${effectiveGuidelineLevel === opt.value ? "is-active" : ""}`}
+                  disabled={effectiveView.isOnline}
                   onClick={() => handleSetGuidelineLevel(opt.value)}
-                  title={`辅助线：${opt.label}（快捷键 G 循环切换）`}
+                  title={
+                    effectiveView.isOnline
+                      ? `联机房间已锁定：${opt.label}`
+                      : `辅助线：${opt.label}（快捷键 G 循环切换）`
+                  }
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
+            {isSpectatingOnline && (
+              <span className="spectate-pill" role="status">观战中</span>
+            )}
           </div>
           <p className="hint-line">{hintText}</p>
         </footer>
@@ -3681,7 +4456,10 @@ export function App() {
 
       {/* Bottom-right compact shot console */}
       {!isReplayActive && (
-        <div className="shot-console" aria-label="击球控制台">
+        <div
+          className={`shot-console ${isSpectatingOnline ? "is-spectating" : ""}`}
+          aria-label={isSpectatingOnline ? "观战模式（击球已锁定）" : "击球控制台"}
+        >
           <div className={`power-box ${aimState.lockState === "locked" ? "is-locked" : ""}`}>
             <div className="power-head">
               <span className="power-title">力度</span>
@@ -3695,7 +4473,7 @@ export function App() {
               max={1}
               step={0.01}
               value={aimState.power}
-              disabled={phase !== "AIMING" || strikeThrusting}
+              disabled={phase !== "AIMING" || strikeThrusting || isSpectatingOnline}
               onChange={(event) => handlePowerSliderChange(Number(event.target.value))}
               onPointerUp={(event) => event.currentTarget.blur()}
             />
@@ -3704,12 +4482,13 @@ export function App() {
                 <button
                   type="button"
                   className="hud-btn hud-btn-primary shot-main-btn"
-                  disabled={phase !== "AIMING" || strikeThrusting}
+                  disabled={phase !== "AIMING" || strikeThrusting || isSpectatingOnline}
                   onClick={() => {
                     unlockAudio();
                     aimControllerRef.current?.lock();
                     syncAimUi();
                     refreshAimGuide();
+                    sendOnlineAimSync(true);
                   }}
                 >
                   锁定方向
@@ -3719,19 +4498,26 @@ export function App() {
                   <button
                     type="button"
                     className="hud-btn hud-btn-primary shot-main-btn"
-                    disabled={phase !== "AIMING" || needFreeBallPick || strikeThrusting}
+                    disabled={
+                      phase !== "AIMING" ||
+                      needFreeBallPick ||
+                      strikeThrusting ||
+                      online.state.awaitingStrikeAck ||
+                      isSpectatingOnline
+                    }
                     onClick={performStrike}
                   >
-                    出杆
+                    {online.state.awaitingStrikeAck ? "出杆中…" : "出杆"}
                   </button>
                   <button
                     type="button"
                     className="hud-btn"
-                    disabled={strikeThrusting}
+                    disabled={strikeThrusting || isSpectatingOnline}
                     onClick={() => {
                       aimControllerRef.current?.unlock();
                       syncAimUi();
                       refreshAimGuide();
+                      sendOnlineAimSync(true);
                       if (cameraControllerRef.current?.getMode() === "cue-line") {
                         requestPointerLockRef.current?.();
                       }
@@ -3746,12 +4532,12 @@ export function App() {
 
           <CueTipControl
             offset={aimState.tipOffset}
-            maxTipOffsetRatio={view.physics.maxTipOffsetRatio}
+            maxTipOffsetRatio={effectiveView.physics.maxTipOffsetRatio}
             minTipY={cueClearanceUi.minTipY}
             elevationDeg={cueClearanceUi.elevationDeg}
             blockedBy={cueClearanceUi.blockedBy}
             stunGuide={stunGuide}
-            disabled={phase !== "AIMING" || strikeThrusting}
+            disabled={phase !== "AIMING" || strikeThrusting || isSpectatingOnline}
             enableKeyboardShortcuts={false}
             sizePx={104}
             onChange={handleTipOffsetChange}
@@ -3764,12 +4550,27 @@ export function App() {
         <MatchSummaryModal
           phase={phase === "MATCH_OVER" ? "MATCH_OVER" : "FRAME_OVER"}
           match={match}
+          onlineState={onlineSummaryState}
           onStartNextFrame={handleStartNextFrame}
           onRematch={handleRematch}
           onOpenNewSetup={handleOpenMatchSetup}
           onExitToPractice={handleExitToPractice}
         />
       )}
+
+      {/* Online lobby modal */}
+      <OnlineLobbyModal
+        open={online.isLobbyOpen}
+        initialTab={online.lobbyInitialTab}
+        initialRoomCode={online.lobbyInitialRoomCode}
+        connectionState={online.connectionState}
+        waitingRoom={online.waitingRoom}
+        lanInviteHosts={online.state.lanInviteHosts}
+        errorText={online.state.errorText}
+        onCreateRoom={online.createRoom}
+        onJoinRoom={online.joinRoom}
+        onCancel={online.closeLobby}
+      />
 
       {/* Local match setup modal */}
       {setupOpen && (
@@ -3783,16 +4584,30 @@ export function App() {
       {/* Confirmation modal for concede / exiting active match */}
       <ConfirmModal
         open={confirmAction !== null}
-        title={confirmAction === "concede" ? "确认认输本局？" : "返回单人练球？"}
+        title={
+          confirmAction === "concede"
+            ? "确认认输本局？"
+            : effectiveView.isOnline
+              ? "离开联机房间？"
+              : "返回单人练球？"
+        }
         message={
           confirmAction === "concede"
-            ? view.isMatch && match !== null
-              ? `当前行动方「${match.players[view.activeActorSeat ?? match.activeSeat].name}」将直接认输本局，对手自动赢得本局。`
+            ? effectiveView.isMatch && match !== null
+              ? `当前行动方「${match.players[effectiveView.activeActorSeat ?? match.activeSeat].name}」将直接认输本局，对手自动赢得本局。`
               : "确认认输本局吗？"
-            : "当前双人对局尚未结束，返回单人练球将放弃本次对局进度（单人练球原有局面会无损恢复）。"
+            : effectiveView.isOnline
+              ? "离开房间将立即退出本次联机对局并吊销重连凭据，返回单人练球（原有练习局面会保留）。"
+              : "当前双人对局尚未结束，返回单人练球将放弃本次对局进度（单人练球原有局面会无损恢复）。"
         }
-        confirmLabel={confirmAction === "concede" ? "确认认输" : "确认返回"}
-        danger={confirmAction === "concede"}
+        confirmLabel={
+          confirmAction === "concede"
+            ? "确认认输"
+            : effectiveView.isOnline
+              ? "确认离开房间"
+              : "确认返回"
+        }
+        danger={confirmAction === "concede" || effectiveView.isOnline}
         onConfirm={handleConfirmAction}
         onCancel={handleCancelConfirm}
       />
@@ -3800,7 +4615,8 @@ export function App() {
       {/* Keyboard shortcuts & help modal */}
       <ShortcutsHelpModal
         open={helpOpen}
-        isMatchMode={view.isMatch}
+        isMatchMode={effectiveView.isMatch}
+        isOnlineMode={effectiveView.isOnline}
         onClose={handleCloseHelp}
       />
     </div>
